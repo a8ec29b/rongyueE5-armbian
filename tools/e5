@@ -143,7 +143,8 @@ if [[ $target == packages ]]; then
     install -m644 "$pubkey" "$output/apt/rongyue-e5.gpg"
     (
         cd "$output/apt"
-        apt-ftparchive packages . | gzip -n > Packages.gz
+        apt-ftparchive packages . > Packages
+        gzip -nc Packages > Packages.gz
         apt-ftparchive -o APT::FTPArchive::Release::Origin='Rongyue E5 Armbian' \
             -o APT::FTPArchive::Release::Architectures=arm64 release . > "$scratch/Release"
         mv "$scratch/Release" Release

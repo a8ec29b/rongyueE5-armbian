@@ -24,10 +24,10 @@ case "$target" in
         packages=(apt/*.deb)
         if gh release view apt --json tagName >/dev/null 2>&1; then
             gh release upload apt "${packages[@]}"
-            gh release upload apt apt/Packages.gz --clobber
+            gh release upload apt apt/{Packages,Packages.gz} --clobber
             gh release upload apt apt/InRelease --clobber
         else
-            gh release create apt "${packages[@]}" apt/{rongyue-e5.gpg,Packages.gz,InRelease} \
+            gh release create apt "${packages[@]}" apt/{rongyue-e5.gpg,Packages,Packages.gz,InRelease} \
                 --target "$GITHUB_SHA" --title 'Rongyue E5 APT' --prerelease --latest=false \
                 --notes 'Signed Debian APT repository for the Rongyue E5 (arm64).'
         fi
