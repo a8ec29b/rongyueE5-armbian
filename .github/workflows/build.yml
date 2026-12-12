@@ -52,8 +52,13 @@ jobs:
           APT_PUBLIC_KEY: ${{ vars.APT_PUBLIC_KEY }}
           APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
         run: |
+          mounts=(-v "$PWD:/work")
+          if [[ "$TARGET" == image ]]; then
+            # Armbian reads the host loop partition numbers here for mknod.
+            mounts+=(-v /dev:/tmp/dev:ro)
+          fi
           docker run --rm --privileged \
-            -v "$PWD:/work" -w /work \
+            "${mounts[@]}" -w /work \
             -e CI -e GITHUB_SHA -e E5_APT_REPOSITORY \
             -e APT_PUBLIC_KEY -e APT_SIGNING_FINGERPRINT \
             rongyue-e5-builder tools/e5 "$TARGET" "$REVISION"
