@@ -22,8 +22,9 @@ function post_family_tweaks_bsp__rongyue_e5() {
 }
 
 function pre_umount_final_image__rongyue_e5_export_lk_payload() {
-	local release="${IMAGE_INSTALLED_KERNEL_VERSION}"
+	local kernel
+	kernel=$(readlink "$MOUNT/boot/Image")
 	install -Dm644 "$MOUNT/usr/share/rongyue-e5/rongyue-e5.sources" "$MOUNT/etc/apt/sources.list.d/rongyue-e5.sources"
-	install -m644 "${MOUNT}/boot/vmlinuz-${release}" "${DESTIMG}/${version}.Image"
-	install -m644 "${MOUNT}/boot/initrd.img-${release}" "${DESTIMG}/${version}.initrd.lz4"
+	install -m644 "$MOUNT/boot/Image" "$DESTIMG/$version.Image"
+	install -m644 "$MOUNT/boot/initrd.img-${kernel#vmlinuz-}" "$DESTIMG/$version.initrd.lz4"
 }
