@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+BOARD_NAME="Rongyue E5"
+BOARD_VENDOR="rongyue"
+BOARDFAMILY="rongyue-e5"
+KERNEL_TARGET="edge"
+FULL_DESKTOP="no"
+BOOTCONFIG="none"
+SERIALCON="ttyS1"
+PACKAGE_LIST_BOARD="lz4 python3-minimal"
+enable_extension "rongyue-e5"

@@ -1,0 +1,30 @@
+{
+  "armbian": {
+    "repository": "https://github.com/armbian/build.git",
+    "commit": "9785444db509fd962d4588a518bfba08038b840e"
+  },
+  "linux": {
+    "repository": "https://github.com/gregkh/linux.git",
+    "releases": "https://www.kernel.org/releases.json",
+    "port_base": "7.3.8"
+  },
+  "board": {
+    "repository": "https://github.com/sprd-linux-devs/e5-linux",
+    "commit": "3dd5ded2aa645882face21169bce154d44a06388"
+  },
+  "drivers": {
+    "repository": "https://github.com/sprd-linux-devs/linux",
+    "base": "a2de78ee6ed8",
+    "commit": "4becc355f6505274ffeec5f7901fe941dba75c7e"
+  },
+  "sleep_patches": {
+    "repository": "https://github.com/CharlesGool/e5-sleep-kernel",
+    "commit": "8e80697d8a3044d0d3550ebb511e68e32e296f33"
+  },
+  "mu300_reference": {
+    "repository": "https://github.com/dikeckaan/mu300-linux",
+    "commit": "c488e1b55c0d3188953ff84f6a76555df0a95ff0",
+    "release": "v2026.12.09.1"
+  },
+  "debian": "trixie"
+}

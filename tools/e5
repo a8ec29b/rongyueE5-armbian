@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+
+case "$#" in
+    2) target=$1; revision=$2 ;;
+    *) echo "Usage: tools/e5 {packages|image} REVISION" >&2; exit 2 ;;
+esac
+[[ $target == packages || $target == image ]]
+[[ $revision =~ ^[0-9]+(\.[0-9]+)+$ ]]
+[[ $(uname -m) == aarch64 ]] || { echo 'Run the build on an ARM64 runner.' >&2; exit 1; }
+
+: "${E5_APT_REPOSITORY:?Set to the GitHub owner/repository}"
+: "${APT_PUBLIC_KEY:?Set to the ASCII-armored archive public key}"
+: "${APT_SIGNING_FINGERPRINT:?Set to the archive signing key fingerprint}"
+
+armbian="$root/cache/armbian"
+stage="$armbian/userpatches"
+output="$root/out/$target"
+mkdir -p "$output" "$armbian"
+
+readarray -t inputs < <(python3 - <<'PY'
+import json
+import re
+import urllib.request
+
+sources = json.load(open('config/sources.json'))
+linux = sources["linux"]
+with urllib.request.urlopen(linux["releases"], timeout=30) as response:
+    index = json.load(response)
+stable = index["latest_stable"]["version"]
+if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", stable):
+    raise SystemExit(f"Unexpected stable Linux version {stable!r}")
+if tuple(map(int, stable.split("."))) < tuple(map(int, linux["port_base"].split("."))):
+    raise SystemExit(f"kernel.org reports {stable}, earlier than our port base")
+release = next(item for item in index["releases"] if item["version"] == stable)
+print(sources["armbian"]["repository"])
+print(sources["armbian"]["commit"])
+print(sources["debian"])
+print(linux["repository"])
+print(stable)
+print(release["source"])
+PY
+)
+(( ${#inputs[@]} == 6 ))
+armbian_repo=${inputs[0]}
+armbian_commit=${inputs[1]}
+debian=${inputs[2]}
+export E5_KERNEL_REPO=${inputs[3]}
+linux_version=${inputs[4]}
+linux_tar_url=${inputs[5]}
+export E5_KERNEL_SERIES=$(cut -d. -f1,2 <<< "$linux_version")
+tag="refs/tags/v$linux_version"
+E5_KERNEL_COMMIT=$(git ls-remote "$E5_KERNEL_REPO" "$tag" "$tag^{}" | sort -k2 |
+    tail -n 1 | cut -f1)
+[[ $E5_KERNEL_COMMIT =~ ^[a-f0-9]{40}$ ]]
+export E5_KERNEL_COMMIT
+
+if [[ ! -d $armbian/.git ]]; then
+    git -C "$armbian" init -q
+fi
+if ! git -C "$armbian" cat-file -e "$armbian_commit^{commit}" 2>/dev/null; then
+    git -C "$armbian" fetch --depth=1 "$armbian_repo" "$armbian_commit"
+fi
+git -C "$armbian" checkout --detach "$armbian_commit"
+
+rm -rf -- "$stage"
+cp -a userpatches "$stage"
+xz -d "$stage/kernel/rongyue-e5/0001-sprd-e5-port.patch.xz"
+overlay="$stage/overlay/bsp-cli"
+install -d "$overlay/usr/share/"{keyrings,rongyue-e5}
+pubkey="$overlay/usr/share/keyrings/rongyue-e5.gpg"
+printf '%s\n' "$APT_PUBLIC_KEY" | gpg --batch --dearmor > "$pubkey"
+unset APT_PUBLIC_KEY
+actual_fingerprint=$(gpg --batch --no-options --show-keys --with-colons "$pubkey" |
+    awk -F: '$1 == "fpr" && !seen++ {print $10}')
+[[ $actual_fingerprint == "$APT_SIGNING_FINGERPRINT" ]]
+cat > "$overlay/usr/share/rongyue-e5/rongyue-e5.sources" <<EOF
+Types: deb
+URIs: https://github.com/$E5_APT_REPOSITORY/releases/download/apt
+Suites: ./
+Architectures: arm64
+Signed-By: /usr/share/keyrings/rongyue-e5.gpg
+EOF
+
+opts=(BOARD=rongyue-e5 BRANCH=edge RELEASE="$debian" BUILD_MINIMAL=yes BUILD_DESKTOP=no
+    REVISION="$revision" KERNEL_CONFIGURE=no BETA=no NETWORKING_STACK=systemd-networkd
+    SKIP_ARMBIAN_REPO=yes KEEP_ORIGINAL_OS_RELEASE=yes
+    DEB_COMPRESS=xz USE_CCACHE=no NO_APT_CACHER=yes)
+if [[ $target == packages ]]; then
+    "$armbian/compile.sh" kernel "${opts[@]}"
+    "$armbian/compile.sh" armbian-bsp-cli "${opts[@]}"
+else
+    "$armbian/compile.sh" build "${opts[@]}" COMPRESS_OUTPUTIMAGE=xz
+fi
+
+shopt -s nullglob
+kernel_debs=("$armbian/output/debs/linux-image-edge-rongyue-e5_${revision}_"*.deb)
+bsp_debs=("$armbian/output/debs/armbian-bsp-cli-rongyue-e5-edge_${revision}_"*.deb)
+(( ${#kernel_debs[@]} == 1 && ${#bsp_debs[@]} == 1 ))
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+dpkg-deb --fsys-tarfile "${kernel_debs[0]}" | tar -xf - -C "$scratch" --wildcards './boot/config-*'
+kernel_configs=("$scratch"/boot/config-*)
+(( ${#kernel_configs[@]} == 1 ))
+config=${kernel_configs[0]}
+grep -qx 'CONFIG_MMC_SDHCI_SPRD=y' "$config"
+grep -qx 'CONFIG_EXT4_FS=y' "$config"
+grep -qx 'CONFIG_USB_G_NCM=m' "$config"
+
+# Keep the exact inputs and compiled configuration with every published build.
+cp "$config" "$scratch/final-kernel.config"
+cat > "$scratch/build-inputs.txt" <<EOF
+Linux: $linux_version
+Linux commit: $E5_KERNEL_COMMIT
+Linux source URL: $linux_tar_url
+Armbian commit: $armbian_commit
+Project commit: ${GITHUB_SHA:-local}
+Debian: $debian
+Package revision: $revision
+APT repository: $E5_APT_REPOSITORY
+EOF
+tar -C "$root" -cJf "$output/e5-build-inputs.tar.xz" \
+    LICENSE config tools userpatches vendor docs \
+    -C "$scratch" final-kernel.config build-inputs.txt
+curl -fLsS --retry 3 -o "$output/linux-$linux_version.tar.xz" "$linux_tar_url"
+curl -fLsS --retry 3 -o "$output/armbian-build-$armbian_commit.tar.gz" \
+    "https://codeload.github.com/armbian/build/tar.gz/$armbian_commit"
+cp "$scratch/build-inputs.txt" "$output/build-inputs.txt"
+
+if [[ $target == packages ]]; then
+    install -d "$output/apt"
+    for package in "${kernel_debs[@]}" "${bsp_debs[@]}"; do
+        name=$(dpkg-deb -f "$package" Package)
+        arch=$(dpkg-deb -f "$package" Architecture)
+        [[ $(dpkg-deb -f "$package" Version) == "$revision" ]]
+        cp "$package" "$output/apt/${name}_${revision}_${arch}.deb"
+    done
+    install -m644 "$pubkey" "$output/apt/rongyue-e5.gpg"
+    (
+        cd "$output/apt"
+        apt-ftparchive packages . | gzip -n > Packages.gz
+        apt-ftparchive -o APT::FTPArchive::Release::Origin='Rongyue E5 Armbian' \
+            -o APT::FTPArchive::Release::Architectures=arm64 release . > "$scratch/Release"
+        mv "$scratch/Release" Release
+    )
+else
+    images=("$armbian/output/images/"*"${revision}"*.img.xz)
+    (( ${#images[@]} == 1 ))
+    image=${images[0]%.img.xz}
+    cp "$image.img.xz" "$output/Armbian-rongyue-e5.img.xz"
+    install -m644 "$image.Image" "$scratch/Image"
+    install -m644 "$image.initrd.lz4" "$scratch/initrd.lz4"
+    install -m755 tools/e5-boot "$scratch/e5-boot"
+    install -m644 docs/install.md "$scratch/INSTALL.md"
+    python3 - "$scratch" <<'PY'
+import runpy
+import sys
+from pathlib import Path
+
+boot = runpy.run_path("tools/e5-boot")
+root = Path(sys.argv[1])
+image = boot["lk_image"]((root / "Image").read_bytes())
+initrd = (root / "initrd.lz4").read_bytes()
+if initrd[:4] != bytes.fromhex("02214c18"):
+    raise SystemExit("initramfs is not a legacy LZ4 frame")
+if boot["PAGE"] + len(boot["aligned"](image)) + len(boot["aligned"](initrd)) >= boot["LK_LIMIT"]:
+    raise SystemExit("kernel and initramfs cannot fit on the boot partition")
+PY
+    tar -C "$scratch" -cJf "$output/rongyue-e5-boot.tar.xz" Image initrd.lz4 e5-boot INSTALL.md
+fi
+(
+    cd "$output"
+    sha256sum ./*.tar.* ./*.txt > SHA256SUMS
+    if [[ $target == image ]]; then
+        sha256sum ./*.img.xz >> SHA256SUMS
+    fi
+)

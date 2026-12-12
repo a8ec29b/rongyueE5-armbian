@@ -1,0 +1,98 @@
+name: Build Rongyue E5 Armbian
+
+on:
+  schedule:
+    - cron: '17 2 * * 1'
+    - cron: '43 2 1 * *'
+  workflow_dispatch:
+    inputs:
+      verify_image:
+        description: Build an image as an Actions artifact for verification
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e5-${{ (github.event.schedule == '43 2 1 * *' || inputs.verify_image) && 'image' || 'apt' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 180
+    outputs:
+      target: ${{ steps.plan.outputs.target }}
+      revision: ${{ steps.plan.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Choose build target and revision
+        id: plan
+        shell: bash
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          VERIFY_IMAGE: ${{ inputs.verify_image }}
+        run: |
+          target=packages
+          if [[ "$SCHEDULE" == '43 2 1 * *' || "$VERIFY_IMAGE" == true ]]; then
+            target=image
+          fi
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          printf 'revision=%s.%s.%s\n' "$(date -u +%Y.%m.%d)" \
+            "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/prepare-build-host
+      - name: Build with Armbian
+        env:
+          TARGET: ${{ steps.plan.outputs.target }}
+          REVISION: ${{ steps.plan.outputs.revision }}
+          E5_APT_REPOSITORY: ${{ github.repository }}
+          APT_PUBLIC_KEY: ${{ vars.APT_PUBLIC_KEY }}
+          APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
+        run: |
+          docker run --rm --privileged \
+            -v "$PWD:/work" -w /work \
+            -e CI -e GITHUB_SHA -e E5_APT_REPOSITORY \
+            -e APT_PUBLIC_KEY -e APT_SIGNING_FINGERPRINT \
+            rongyue-e5-builder tools/e5 "$TARGET" "$REVISION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e5-${{ steps.plan.outputs.target }}
+          path: out/${{ steps.plan.outputs.target }}/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload Armbian logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: armbian-build-logs
+          path: cache/armbian/output/logs/
+          if-no-files-found: ignore
+
+  publish:
+    needs: build
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      (needs.build.outputs.target == 'packages' || github.event_name == 'schedule')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: e5-${{ needs.build.outputs.target }}
+          path: out/publication
+      - name: Publish successful build to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.build.outputs.target }}
+          REVISION: ${{ needs.build.outputs.revision }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
+        run: tools/e5-publish "$TARGET" "$REVISION" out/publication

@@ -1,0 +1,9 @@
+name: Prepare Armbian build host
+description: Build the native ARM64 container used by Armbian
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        test "$RUNNER_ARCH" = ARM64
+        docker build -t rongyue-e5-builder tools/docker

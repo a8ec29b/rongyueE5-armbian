@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# LK Image layout and Android boot v4 layout adapted from e5-linux:
+# upstream/wrap-image.py and boot/build-boot-image.py.
+import argparse
+import hashlib
+import shlex
+import struct
+import subprocess
+import tempfile
+import zlib
+from pathlib import Path
+
+PAGE = 4096
+BOOT_SIZE = 64 << 20
+LK_LIMIT = 56 << 20
+MISC_OFFSET = 2048
+
+
+def aligned(payload):
+    return payload + bytes(-len(payload) % PAGE)
+
+
+def lk_image(image):
+    if image[56:60] != b"ARMd":
+        raise ValueError("the kernel must be an uncompressed arm64 Image")
+    _, _, offset, size, flags = struct.unpack_from("<IIQQQ", image)
+    if offset != 0:
+        raise ValueError("the kernel Image must have text_offset=0")
+    gap = 0x180000
+    header = struct.pack("<IIQQQQQQ4sI", 0x14000000 | (gap // 4), 0,
+                         0x80000, gap + size, flags, 0, 0, 0, b"ARMd", 0)
+    return header.ljust(gap, b"\0") + image
+
+
+def boot_image(stock, kernel, initrd):
+    if len(stock) != BOOT_SIZE or stock[:8] != b"ANDROID!" or stock[-64:-60] != b"AVBf":
+        raise ValueError("expected E5 64 MiB Android boot partition dump with AVB footer")
+    if struct.unpack_from("<I", stock, 40)[0] != 4:
+        raise ValueError("expected an Android v4 boot header")
+    if initrd[:4] != bytes.fromhex("02214c18"):
+        raise ValueError("the initramfs must start with a legacy LZ4 frame (mkinitramfs -c lz4)")
+    offset, size = struct.unpack_from(">QQ", stock, len(stock) - 44)
+    if offset < PAGE or offset + size > len(stock) - 64 or stock[offset:offset + 4] != b"AVB0":
+        raise ValueError("the stock boot image has no usable vbmeta")
+    kernel = lk_image(kernel)
+    header = bytearray(stock[:PAGE])
+    struct.pack_into("<II", header, 8, len(kernel), len(initrd))
+    header[44:1580] = bytes(1536)
+    struct.pack_into("<I", header, 1580, 0)
+    body = bytes(header) + aligned(kernel) + aligned(initrd)
+    original_size = len(body)
+    body += stock[offset:offset + size]
+    if len(body) > LK_LIMIT:
+        raise ValueError("the boot payload exceeds the E5 56 MiB limit")
+    footer = bytearray(stock[-64:])
+    struct.pack_into(">QQQ", footer, 12, original_size, original_size, size)
+    return body.ljust(BOOT_SIZE - len(footer), b"\0") + footer
+
+
+def trial_control(original, active):
+    if (len(original) != 32 or original[:4] != f"_{active}\0\0".encode()
+            or original[4:8] != b"BCAB" or original[9] & 7 != 2
+            or zlib.crc32(original[:28]) != struct.unpack_from("<I", original, 28)[0]):
+        raise ValueError("the live A/B control block could not be verified")
+    android = 12 if active == "a" else 14
+    linux = 26 - android
+    if not original[android] & 128 or not original[android] & 15:
+        raise ValueError("the running Android slot is not marked successful")
+    trial = bytearray(original)
+    trial[:4] = b"_b\0\0" if active == "a" else b"_a\0\0"
+    trial[android] = 0x9E  # priority 14, successful, one remaining try
+    trial[linux:linux + 2] = bytes((0x2F, 0))  # priority 15, two tries, verity flag clear
+    struct.pack_into("<I", trial, 28, zlib.crc32(trial[:28]))
+    return trial
+
+
+def flash_trial(args):
+    adb = ["adb"] + (["-s", args.serial] if args.serial else [])
+
+    def shell(command):
+        return subprocess.check_output([*adb, "exec-out", command])
+
+    prefix = "" if shell("id -u").strip() == b"0" else "su -c "
+
+    def root(command):
+        return shell(prefix + shlex.quote(command) if prefix else command)
+
+    if (root("id -u").strip() != b"0"
+            or shell("getprop ro.boot.verifiedbootstate").strip() != b"orange"):
+        raise ValueError("connect the E5 in rooted Android with its bootloader unlocked")
+    if shell("getprop ro.product.device").strip() != b"ums9158_1h10":
+        raise ValueError("the Android device ID is not ums9158_1h10")
+    slot = shell("getprop ro.boot.slot_suffix").decode().strip()
+    if slot not in ("_a", "_b"):
+        raise ValueError("the active Android slot is unknown")
+    linux_slot = "b" if slot == "_a" else "a"
+    target = f"/dev/block/by-name/boot_{linux_slot}"
+    misc = "/dev/block/by-name/misc"
+    read_control = f"dd if={misc} bs=1 skip={MISC_OFFSET} count=32 2>/dev/null"
+    control = root(read_control)
+    trial = trial_control(control, slot[1])
+    stock = root(f"dd if={target} bs=4M count=16 2>/dev/null")
+    image = boot_image(stock, args.kernel.read_bytes(), args.initrd.read_bytes())
+    args.backup.mkdir()
+    (args.backup / f"boot_{linux_slot}.img").write_bytes(stock)
+    (args.backup / "misc-control.bin").write_bytes(control)
+
+    with tempfile.TemporaryDirectory() as temp:
+        temp = Path(temp)
+        local_image = temp / "boot.img"
+        local_misc = temp / "misc-control.bin"
+        local_image.write_bytes(image)
+        local_misc.write_bytes(trial)
+        remote = shell("mktemp -d /data/local/tmp/rongyue-e5.XXXXXX").decode().strip()
+        if not remote.startswith("/data/local/tmp/rongyue-e5.") or not remote.rsplit(".", 1)[1].isalnum():
+            raise ValueError("Android could not allocate a staging directory")
+        try:
+            for file in (local_image, local_misc):
+                subprocess.run([*adb, "push", str(file), f"{remote}/{file.name}"], check=True)
+            root(f"dd if={remote}/boot.img of={target} bs=4M conv=fsync 2>/dev/null")
+            digest = root(f"sha256sum {target}").split()[0].decode()
+            if digest != hashlib.sha256(image).hexdigest() or root(read_control) != control:
+                raise ValueError("boot read-back failed or A/B state changed; Linux slot was not armed")
+            root(f"dd if={remote}/misc-control.bin of={misc} bs=1 seek={MISC_OFFSET} conv=notrunc,fsync 2>/dev/null")
+            if root(read_control) != trial:
+                raise ValueError("A/B control read-back failed; retain the backups before rebooting")
+        finally:
+            shell(f"rm -r {remote}")
+    print(f"Trial armed on slot {linux_slot}. To start it, run adb reboot for this device.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Prepare or trial boot the Rongyue E5 Armbian kernel")
+    sub = parser.add_subparsers(dest="action", required=True)
+    pack = sub.add_parser("pack")
+    pack.add_argument("stock", type=Path)
+    pack.add_argument("kernel", type=Path)
+    pack.add_argument("initrd", type=Path)
+    pack.add_argument("output", type=Path)
+    flash = sub.add_parser("flash-trial")
+    flash.add_argument("kernel", type=Path)
+    flash.add_argument("initrd", type=Path)
+    flash.add_argument("--backup", required=True, type=Path)
+    flash.add_argument("--serial")
+    args = parser.parse_args()
+    try:
+        if args.action == "pack":
+            args.output.write_bytes(boot_image(args.stock.read_bytes(), args.kernel.read_bytes(),
+                                               args.initrd.read_bytes()))
+        else:
+            flash_trial(args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as err:
+        parser.exit(1, f"{err}\n")
+
+
+if __name__ == "__main__":
+    main()

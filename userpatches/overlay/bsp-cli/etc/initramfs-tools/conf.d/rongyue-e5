@@ -1,0 +1,2 @@
+COMPRESS=lz4
+MODULES=list
