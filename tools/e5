@@ -20,6 +20,8 @@ armbian="$root/cache/armbian"
 stage="$armbian/userpatches"
 output="$root/out/$target"
 mkdir -p "$output" "$armbian"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
 
 readarray -t inputs < <(python3 - <<'PY'
 import json
@@ -60,6 +62,7 @@ export E5_KERNEL_COMMIT
 
 if [[ ! -d $armbian/.git ]]; then
     git -C "$armbian" init -q
+    git -C "$armbian" remote add origin "$armbian_repo"
 fi
 if ! git -C "$armbian" cat-file -e "$armbian_commit^{commit}" 2>/dev/null; then
     git -C "$armbian" fetch --depth=1 "$armbian_repo" "$armbian_commit"
@@ -72,9 +75,10 @@ xz -d "$stage/kernel/rongyue-e5/0001-sprd-e5-port.patch.xz"
 overlay="$stage/overlay/bsp-cli"
 install -d "$overlay/usr/share/"{keyrings,rongyue-e5}
 pubkey="$overlay/usr/share/keyrings/rongyue-e5.gpg"
-printf '%s\n' "$APT_PUBLIC_KEY" | gpg --batch --dearmor > "$pubkey"
+install -d -m700 "$scratch/gnupg"
+printf '%s\n' "$APT_PUBLIC_KEY" | gpg --homedir "$scratch/gnupg" --batch --dearmor > "$pubkey"
 unset APT_PUBLIC_KEY
-actual_fingerprint=$(gpg --batch --no-options --show-keys --with-colons "$pubkey" |
+actual_fingerprint=$(gpg --homedir "$scratch/gnupg" --batch --show-keys --with-colons "$pubkey" |
     awk -F: '$1 == "fpr" && !seen++ {print $10}')
 [[ $actual_fingerprint == "$APT_SIGNING_FINGERPRINT" ]]
 cat > "$overlay/usr/share/rongyue-e5/rongyue-e5.sources" <<EOF
@@ -100,8 +104,6 @@ shopt -s nullglob
 kernel_debs=("$armbian/output/debs/linux-image-edge-rongyue-e5_${revision}_"*.deb)
 bsp_debs=("$armbian/output/debs/armbian-bsp-cli-rongyue-e5-edge_${revision}_"*.deb)
 (( ${#kernel_debs[@]} == 1 && ${#bsp_debs[@]} == 1 ))
-scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
 dpkg-deb --fsys-tarfile "${kernel_debs[0]}" | tar -xf - -C "$scratch" --wildcards './boot/config-*'
 kernel_configs=("$scratch"/boot/config-*)
 (( ${#kernel_configs[@]} == 1 ))

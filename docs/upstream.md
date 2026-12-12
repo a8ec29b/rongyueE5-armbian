@@ -10,4 +10,4 @@
 
 E5 信息屏的当前实现由 Cage/Cog 前端和 uhttpd/ucode 后端组成。后端的 ubus、UCI、procd 和专用 RPC 同时承担蜂窝、流量、短信、电源和系统设置。当前集成到 Debian 的显示功能为内核 DRM、framebuffer、背光和触控。信息屏应用留待后端可独立于 OpenWrt 时移植。
 
-仓库自有脚本使用 MIT；内核补丁使用 GPL-2.0-only。\x60vendor/kernel/\x60 保存沿用的许可证。
+仓库自有脚本使用 MIT；内核补丁使用 GPL-2.0-only。`vendor/kernel/` 保存沿用的许可证。
