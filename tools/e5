@@ -154,8 +154,8 @@ else
     (( ${#images[@]} == 1 ))
     image=${images[0]%.img.xz}
     cp "$image.img.xz" "$output/Armbian-rongyue-e5.img.xz"
-    install -m644 "$image.Image" "$scratch/Image"
-    install -m644 "$image.initrd.lz4" "$scratch/initrd.lz4"
+    xz -dc "$image.Image.xz" > "$scratch/Image"
+    xz -dc "$image.initrd.lz4.xz" > "$scratch/initrd.lz4"
     install -m755 tools/e5-boot "$scratch/e5-boot"
     install -m644 docs/install.md "$scratch/INSTALL.md"
     python3 - "$scratch" <<'PY'
