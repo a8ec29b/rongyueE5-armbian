@@ -1,0 +1,81 @@
+diff --git a/drivers/unisoc_platform/sprd_wlan_combo/common/cfg80211.c b/drivers/unisoc_platform/sprd_wlan_combo/common/cfg80211.c
+--- a/drivers/unisoc_platform/sprd_wlan_combo/common/cfg80211.c
++++ b/drivers/unisoc_platform/sprd_wlan_combo/common/cfg80211.c
+@@ -494,18 +494,13 @@
+ 	return ret;
+ }
+ 
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+ int sprd_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+-			  int link_id, u8 key_index, bool pairwise, const u8 *mac_addr,
+-			  struct key_params *params)
+-#else
+-int sprd_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+-			  u8 key_index, bool pairwise, const u8 *mac_addr,
+-			  struct key_params *params)
+-#endif
++			  int link_id, u8 key_index, enum nl80211_key_type type,
++			  const u8 *mac_addr, struct key_params *params)
+ {
+ 	struct net_device *ndev = wdev->netdev;
+ 	struct sprd_vif *vif = netdev_priv(ndev);
++	bool pairwise = type == NL80211_KEYTYPE_PAIRWISE;
+ 
+ 	netdev_info(ndev, "%s key_index=%d, pairwise=%d, key_len=%d\n",
+ 		    __func__, key_index, pairwise, params->key_len);
+@@ -525,16 +520,13 @@
+ 					       mac_addr);
+ }
+ 
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+ int sprd_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+-			 int link_id, u8 key_index, bool pairwise, const u8 *mac_addr)
+-#else
+-int sprd_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+-			  u8 key_index, bool pairwise, const u8 *mac_addr)
+-#endif
++			  int link_id, u8 key_index, enum nl80211_key_type type,
++			  const u8 *mac_addr)
+ {
+ 	struct net_device *ndev = wdev->netdev;
+ 	struct sprd_vif *vif = netdev_priv(ndev);
++	bool pairwise = type == NL80211_KEYTYPE_PAIRWISE;
+ 
+ 	netdev_info(ndev, "%s key_index=%d, pairwise=%d\n",
+ 		    __func__, key_index, pairwise);
+diff --git a/sound/soc/sprd/unisoc/codec/aw87xxx/aw87xxx_device.c b/sound/soc/sprd/unisoc/codec/aw87xxx/aw87xxx_device.c
+--- a/sound/soc/sprd/unisoc/codec/aw87xxx/aw87xxx_device.c
++++ b/sound/soc/sprd/unisoc/codec/aw87xxx/aw87xxx_device.c
+@@ -419,6 +419,8 @@
+ 
+ void aw87xxx_dev_hw_pwr_ctrl(struct aw_device *aw_dev, bool enable)
+ {
++	struct gpio_desc *reset;
++
+ 	if (aw_dev->hwen_status == AW_DEV_HWEN_INVALID) {
+ 		AW_DEV_LOGD(aw_dev->dev, "product not have reset-pin,hardware pwd control invalid");
+ 		return;
+@@ -434,11 +436,12 @@
+ 		return;
+ 	}
+ 
++	reset = gpio_to_desc(aw_dev->rst_gpio);
+ 	if (enable) {
+ 		if (!aw_dev->power_on_disabled) {
+-			gpio_set_value_cansleep(aw_dev->rst_gpio, AW_GPIO_LOW_LEVEL);
++			gpiod_set_raw_value_cansleep(reset, AW_GPIO_LOW_LEVEL);
+ 			mdelay(2);
+-			gpio_set_value_cansleep(aw_dev->rst_gpio, AW_GPIO_HIGHT_LEVEL);
++			gpiod_set_raw_value_cansleep(reset, AW_GPIO_HIGHT_LEVEL);
+ 			mdelay(2);
+ 		}
+ 
+@@ -446,7 +449,7 @@
+ 		AW_DEV_LOGI(aw_dev->dev, "hw power on");
+ 	} else {
+ 		if (!aw_dev->power_off_disabled) {
+-			gpio_set_value_cansleep(aw_dev->rst_gpio, AW_GPIO_LOW_LEVEL);
++			gpiod_set_raw_value_cansleep(reset, AW_GPIO_LOW_LEVEL);
+ 			mdelay(2);
+ 		}
+ 
