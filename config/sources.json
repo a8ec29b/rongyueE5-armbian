@@ -6,7 +6,7 @@
   "linux": {
     "repository": "https://github.com/gregkh/linux.git",
     "releases": "https://www.kernel.org/releases.json",
-    "port_base": "7.3.8"
+    "port_base": "7.4"
   },
   "board": {
     "repository": "https://github.com/sprd-linux-devs/e5-linux",
