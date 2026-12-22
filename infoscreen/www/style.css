@@ -1,0 +1,86 @@
+/* 320x480 portrait panel, dark: most of the time this is read at a glance */
+:root {
+	--bg: #0b0e13;
+	--card: #161b23;
+	--line: #232a35;
+	--text: #e8ecf2;
+	--dim: #8b95a5;
+	--accent: #4aa3ff;
+	--good: #3ccf7a;
+	--fair: #f2c14b;
+	--poor: #f0625a;
+	--focus: #ffffff;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+	margin: 0;
+	width: 100%;
+	height: 100%;
+	overflow: hidden;
+	background: var(--bg);
+	color: var(--text);
+	font-family: "Noto Sans CJK SC", "DejaVu Sans", sans-serif;
+	font-size: 15px;
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+/* status bar */
+#bar {
+	position: absolute; top: 0; left: 0; right: 0;
+	height: 30px;
+	padding: 0 8px;
+	display: flex; align-items: center; justify-content: space-between;
+	font-size: 13px;
+	background: #07090d;
+	border-bottom: 1px solid var(--line);
+}
+#bar .left, #bar .right { display: flex; align-items: center; gap: 6px; }
+.bat {
+	position: relative; display: inline-block;
+	width: 22px; height: 11px;
+	border: 1.5px solid var(--text); border-radius: 2px;
+}
+.bat::after {
+	content: ""; position: absolute; right: -4px; top: 2.5px;
+	width: 2px; height: 4px; background: var(--text); border-radius: 0 1px 1px 0;
+}
+.bat b { position: absolute; left: 1px; right: 1px; top: 1px; bottom: 1px; border-radius: 1px; transform: scaleX(0); transform-origin: left center; background: var(--good); }
+.bat.low b { background: var(--poor); }
+.bat.charging b { background: var(--accent); }
+
+#pages {
+	position: absolute;
+	inset: 30px 0 0;
+	padding: 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+	overflow-y: auto;
+}
+.card { flex-shrink: 0; }
+.card {
+	background: var(--card);
+	border-radius: 10px;
+	padding: 9px 11px;
+}
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.label { color: var(--dim); }
+.label { flex-shrink: 0; }
+/* long values (addresses, versions, firmware) wrap instead of ending in "..." */
+.value { text-align: right; min-width: 0; overflow-wrap: anywhere; }
+.value.one { white-space: nowrap; }   /* short lines that must not break (the battery) */
+#ov-bat { font-size: 13px; }
+.meter .mh { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 5px; }
+.meter .mh span:first-child { color: var(--dim); }
+.track { height: 7px; background: var(--line); border-radius: 4px; overflow: hidden; }
+.track div { height: 100%; width: 0; border-radius: 4px; background: var(--dim); transition: width 0.4s; }
+.usage .track { height: 5px; }
+.usage .track + .mh { margin-top: 7px; }
+.temperatures { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 14px; }
+.temperature { display: flex; justify-content: space-between; gap: 6px; font-size: 13px; }
+.temperature .label { font-size: inherit; }
+.temperature .value { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.temperatures[hidden] { display: none; }

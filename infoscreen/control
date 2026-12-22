@@ -1,0 +1,10 @@
+Package: e5-infoscreen-armbian
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: all
+Maintainer: a8ec29b <65098964+a8ec29b@users.noreply.github.com>
+Depends: python3, cage, cog, fonts-noto-cjk, libpam-systemd, libgl1-mesa-dri
+Description: Rongyue E5 panel dashboard for Armbian
+ Displays battery, memory, storage and thermal status in a local Wayland
+ kiosk session on the Rongyue E5.

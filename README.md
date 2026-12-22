@@ -8,3 +8,4 @@
 - [APT 源与内核更新](docs/updates.md)
 - [构建和发布维护](docs/build.md)
 - [上游来源与许可证](docs/upstream.md)
+- [信息屏移植试用](docs/infoscreen.md)

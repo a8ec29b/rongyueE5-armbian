@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+umask 022
+
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+output=${1:-e5-infoscreen-armbian_0.1.0_all.deb}
+package=$(mktemp -d)
+trap 'rm -rf -- "$package"' EXIT
+chmod 755 "$package"
+
+install -Dm644 "$source_dir/control" "$package/DEBIAN/control"
+install -Dm755 "$source_dir/e5-infoscreen" "$package/usr/bin/e5-infoscreen"
+install -Dm644 "$source_dir/LICENSE" "$package/usr/share/doc/e5-infoscreen-armbian/copyright"
+install -d "$package/usr/share/e5-infoscreen/www"
+install -m644 "$source_dir"/www/* "$package/usr/share/e5-infoscreen/www/"
+dpkg-deb --root-owner-group --build "$package" "$output"

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>荣悦 E5</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="bar">
+	<span>荣悦 E5</span>
+	<div class="right">
+		<span id="bar-bat" class="bat" aria-hidden="true"><b></b></span>
+		<span id="bar-batpct">--</span>
+		<span id="bar-clock">--:--</span>
+	</div>
+</header>
+
+<main id="pages">
+	<div id="status-error" class="card" role="status" hidden>暂时无法读取设备状态</div>
+	<div class="card row">
+		<span class="label">电池</span>
+		<span id="ov-bat" class="value one"></span>
+	</div>
+	<div class="card row">
+		<span class="label">电流 / 电压</span>
+		<span id="ov-power" class="value"></span>
+	</div>
+	<div class="card meter usage">
+		<div class="mh"><span>内存</span><span id="ov-mem">--</span></div>
+		<div class="track"><div id="ov-mem-bar"></div></div>
+		<div class="mh"><span>存储</span><span id="ov-disk">--</span></div>
+		<div class="track"><div id="ov-disk-bar"></div></div>
+	</div>
+	<div id="ov-temps" class="card temperatures" hidden></div>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
