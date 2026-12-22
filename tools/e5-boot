@@ -4,6 +4,9 @@
 # upstream/wrap-image.py and boot/build-boot-image.py.
 import argparse
 import hashlib
+import json
+import os
+import re
 import shlex
 import struct
 import subprocess
@@ -15,6 +18,7 @@ PAGE = 4096
 BOOT_SIZE = 64 << 20
 LK_LIMIT = 56 << 20
 MISC_OFFSET = 2048
+SD_ROOT = "rongyue-e5"
 
 
 def aligned(payload):
@@ -58,28 +62,208 @@ def boot_image(stock, kernel, initrd):
     return body.ljust(BOOT_SIZE - len(footer), b"\0") + footer
 
 
-def trial_control(original, active):
-    if (len(original) != 32 or original[:4] != f"_{active}\0\0".encode()
+def checked_control(original):
+    if (len(original) != 32
             or original[4:8] != b"BCAB" or original[9] & 7 != 2
             or zlib.crc32(original[:28]) != struct.unpack_from("<I", original, 28)[0]):
         raise ValueError("the live A/B control block could not be verified")
+    return bytearray(original)
+
+
+def control_crc(control):
+    struct.pack_into("<I", control, 28, zlib.crc32(control[:28]))
+    return control
+
+
+def trial_control(original, active):
+    trial = checked_control(original)
+    if original[:4] != f"_{active}\0\0".encode():
+        raise ValueError("the live A/B control block does not match the Android slot")
     android = 12 if active == "a" else 14
     linux = 26 - android
     if not original[android] & 128 or not original[android] & 15:
         raise ValueError("the running Android slot is not marked successful")
-    trial = bytearray(original)
     trial[:4] = b"_b\0\0" if active == "a" else b"_a\0\0"
     trial[android] = 0x9E  # priority 14, successful, one remaining try
     trial[linux:linux + 2] = bytes((0x2F, 0))  # priority 15, two tries, verity flag clear
-    struct.pack_into("<I", trial, 28, zlib.crc32(trial[:28]))
-    return trial
+    return control_crc(trial)
+
+
+def initrd_for_storage(initrd, storage):
+    if storage == "sd":
+        return initrd
+    archive = subprocess.check_output(["lz4", "-dc"], input=initrd)
+    entries = subprocess.check_output(["cpio", "--quiet", "-it"], input=archive)
+    if not any(entry.removeprefix(b"./") == b"scripts/init-premount/rongyue-e5-root"
+               for entry in entries.splitlines()):
+        raise ValueError("the initramfs does not include E5 storage selection")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "etc").mkdir()
+        (root / "etc/rongyue-e5-storage").write_text("emmc\n")
+        settings = subprocess.check_output(
+            ["cpio", "--quiet", "-o", "-H", "newc", "--owner=0:0"],
+            cwd=root, input=b"etc/rongyue-e5-storage\n",
+        )
+    return subprocess.check_output(
+        ["lz4", "-l", "-9", "-c"], input=archive + bytes(-len(archive) % 4) + settings,
+    )
+
+
+def output(*command):
+    return subprocess.check_output(command, text=True).strip()
+
+
+def linux_slot():
+    if (not os.uname().release.endswith("-edge-rongyue-e5")
+            or Path("/proc/device-tree/model").read_bytes().rstrip(b"\0") != b"Unisoc UMS9621-base Board"):
+        raise ValueError("expected a Rongyue E5 booted through its stock LK")
+    config = Path("/proc/bootconfig").read_text()
+    slot = re.search(r'^androidboot\.slot_suffix\s*=\s*"_([ab])"$', config, re.MULTILINE)
+    if not slot:
+        raise ValueError("the running Linux slot is unknown")
+    return slot[1]
+
+
+def emmc_partitions():
+    if Path("/sys/class/block/mmcblk0/device/type").read_text().strip() != "MMC":
+        raise ValueError("mmcblk0 is not the internal eMMC")
+    table = json.loads(output("sfdisk", "--json", "/dev/mmcblk0"))["partitiontable"]
+    return {part["name"]: Path(part["node"]) for part in table["partitions"]}
+
+
+def read_control(device):
+    with device.open("rb") as source:
+        source.seek(MISC_OFFSET)
+        return checked_control(source.read(32))
+
+
+def write_control(device, original, replacement):
+    if read_control(device) != original:
+        raise ValueError("A/B state changed during installation")
+    with device.open("r+b") as target:
+        target.seek(MISC_OFFSET)
+        target.write(control_crc(replacement))
+        target.flush()
+        os.fsync(target.fileno())
+    if read_control(device) != replacement:
+        raise ValueError("A/B control read-back failed")
+
+
+def digest_region(path, start, size):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        source.seek(start)
+        while size:
+            block = source.read(min(size, 4 << 20))
+            if not block:
+                raise ValueError(f"unexpected end of {path}")
+            size -= len(block)
+            digest.update(block)
+    return digest.digest()
+
+
+def install_emmc(args):
+    slot = linux_slot()
+    root = output("findmnt", "-n", "-o", "SOURCE", "/")
+    if not re.fullmatch(r"/dev/mmcblk[0-9]+p[0-9]+", root):
+        raise ValueError("boot Armbian from a TF card before installing to eMMC")
+    card = Path(root).name.rsplit("p", 1)[0]
+    if Path(f"/sys/class/block/{card}/device/type").read_text().strip() != "SD":
+        raise ValueError("boot Armbian from a TF card before installing to eMMC")
+    parts = emmc_partitions()
+    data, boot, misc = (parts[name] for name in ("userdata", f"boot_{slot}", "misc"))
+    holders = Path("/sys/class/block") / data.name / "holders"
+    if (output("lsblk", "-n", "-o", "MOUNTPOINTS", str(data)) or any(holders.iterdir())
+            or str(data) in output("swapon", "--noheadings", "--raw", "--show=NAME").splitlines()):
+        raise ValueError("unmount userdata before installing")
+
+    table = json.loads(output("sfdisk", "--json", str(args.image)))["partitiontable"]
+    partition, = table["partitions"]
+    if table["label"] != "gpt" or partition.get("name") != "rootfs":
+        raise ValueError("expected the E5 GPT system image")
+    offset = partition["start"] * table["sectorsize"]
+    size = partition["size"] * table["sectorsize"]
+    if offset + size > args.image.stat().st_size or size > int(output("blockdev", "--getsize64", str(data))):
+        raise ValueError("the root image does not fit userdata")
+    probe = ("blkid", "-p", "-O", str(offset), "-S", str(size), "-o", "value")
+    if output(*probe, "-s", "TYPE", str(args.image)) != "ext4" or output(
+        *probe, "-s", "LABEL", str(args.image),
+    ) != SD_ROOT:
+        raise ValueError("the image does not contain the Armbian ext4 root")
+    old_uuid = output(*probe, "-s", "UUID", str(args.image))
+    stock = boot.read_bytes()
+    initrd = initrd_for_storage(args.initrd.read_bytes(), "emmc")
+    image = boot_image(stock, args.kernel.read_bytes(), initrd)
+    original = read_control(misc)
+    linux = 12 if slot == "a" else 14
+    if original[:4] != f"_{slot}\0\0".encode() or original[linux] & 15 != 15:
+        raise ValueError("the A/B record does not identify the running Linux slot")
+    trial = original.copy()
+    trial[linux:linux + 2] = bytes((0x2F, 0))
+
+    args.backup.mkdir()
+    (args.backup / f"boot_{slot}.img").write_bytes(stock)
+    (args.backup / "misc-control.bin").write_bytes(original)
+    (args.backup / "emmc.sfdisk").write_text(output("sfdisk", "--dump", "/dev/mmcblk0") + "\n")
+    subprocess.run(["sfdisk", "--backup-pt-sectors", "-O", str(args.backup / "gpt"),
+                    "/dev/mmcblk0"], check=True)
+    digest = digest_region(args.image, offset, size)
+    subprocess.run(["dd", f"if={args.image}", f"of={data}", "bs=4M",
+                    "iflag=skip_bytes,count_bytes", f"skip={offset}", f"count={size}",
+                    "conv=fsync", "status=progress"], check=True)
+    if digest_region(data, 0, size) != digest:
+        raise ValueError("userdata read-back failed")
+    subprocess.run(["e2fsck", "-fn", data], check=True)
+    subprocess.run(["tune2fs", "-U", "random", data], check=True)
+    subprocess.run(["resize2fs", data], check=True)
+    uuid = output("blkid", "-p", "-s", "UUID", str(data))
+    with tempfile.TemporaryDirectory() as directory:
+        mount = Path(directory)
+        subprocess.run(["mount", "-t", "ext4", data, mount], check=True)
+        try:
+            fstab = mount / "etc/fstab"
+            content, matches = re.subn(
+                rf"^UUID={re.escape(old_uuid)}(?=\s+/\s)", f"UUID={uuid}",
+                fstab.read_text(), flags=re.MULTILINE,
+            )
+            if matches != 1:
+                raise ValueError("the Armbian root UUID is missing from fstab")
+            fstab.write_text(content)
+            (mount / "root/.no_rootfs_resize").touch()
+        finally:
+            subprocess.run(["umount", mount], check=True)
+    subprocess.run(["e2fsck", "-fn", data], check=True)
+    with boot.open("wb") as target:
+        target.write(image)
+        target.flush()
+        os.fsync(target.fileno())
+    if digest_region(boot, 0, BOOT_SIZE) != hashlib.sha256(image).digest():
+        raise ValueError("boot read-back failed")
+    write_control(misc, original, trial)
+    print(f"eMMC trial ready on slot {slot}. Shut down, remove the TF card, and boot.")
+
+
+def mark_emmc_success():
+    slot = linux_slot()
+    parts = emmc_partitions()
+    if output("findmnt", "-n", "-o", "SOURCE", "/") != str(parts["userdata"]):
+        raise ValueError("the running root filesystem is not on eMMC userdata")
+    original = read_control(parts["misc"])
+    success = original.copy()
+    linux = 12 if slot == "a" else 14
+    if original[:4] != f"_{slot}\0\0".encode() or original[linux] & 15 != 15:
+        raise ValueError("the A/B record does not identify the running Linux slot")
+    success[linux] |= 0x80
+    write_control(parts["misc"], original, success)
+    print(f"eMMC slot {slot} marked successful.")
 
 
 def flash_trial(args):
     adb = ["adb"] + (["-s", args.serial] if args.serial else [])
 
     def shell(command):
-        return subprocess.check_output([*adb, "exec-out", command])
+        return subprocess.check_output([*adb, "shell", "-T", command])
 
     prefix = "" if shell("id -u").strip() == b"0" else "su -c "
 
@@ -138,19 +322,33 @@ def main():
     pack.add_argument("kernel", type=Path)
     pack.add_argument("initrd", type=Path)
     pack.add_argument("output", type=Path)
+    pack.add_argument("--storage", choices=("sd", "emmc"), default="sd")
     flash = sub.add_parser("flash-trial")
     flash.add_argument("kernel", type=Path)
     flash.add_argument("initrd", type=Path)
     flash.add_argument("--backup", required=True, type=Path)
     flash.add_argument("--serial")
+    install = sub.add_parser("install-emmc", help="replace userdata from a running TF Armbian system")
+    install.add_argument("image", type=Path, help="uncompressed Armbian disk image")
+    install.add_argument("kernel", type=Path)
+    install.add_argument("initrd", type=Path)
+    install.add_argument("--backup", required=True, type=Path)
+    install.add_argument("--erase-userdata", action="store_true", required=True)
+    sub.add_parser("mark-emmc-success", help="make the verified eMMC Linux slot persistent")
     args = parser.parse_args()
     try:
         if args.action == "pack":
-            args.output.write_bytes(boot_image(args.stock.read_bytes(), args.kernel.read_bytes(),
-                                               args.initrd.read_bytes()))
-        else:
+            initrd = initrd_for_storage(args.initrd.read_bytes(), args.storage)
+            args.output.write_bytes(boot_image(args.stock.read_bytes(), args.kernel.read_bytes(), initrd))
+        elif args.action == "flash-trial":
             flash_trial(args)
-    except (OSError, ValueError, subprocess.CalledProcessError) as err:
+        elif os.geteuid() != 0:
+            raise ValueError("run this command as root on the E5")
+        elif args.action == "install-emmc":
+            install_emmc(args)
+        else:
+            mark_emmc_success()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
         parser.exit(1, f"{err}\n")
 
 

@@ -1,2 +1,9 @@
 COMPRESS=lz4
 MODULES=list
+
+# initramfs-tools sources this configuration during generation and at boot.
+# LK's vendor ramdisk can leave a /lib directory in place of Debian's symlink.
+# Restore the loader before the first initramfs script uses a glibc binary.
+if [ "$0" = /init ] && [ ! -e /lib/ld-linux-aarch64.so.1 ]; then
+    ln -sf /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1
+fi

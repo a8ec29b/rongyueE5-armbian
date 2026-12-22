@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+case "${1:-}" in
+    prereqs) exit 0 ;;
+esac
+
+if [ -f /etc/rongyue-e5-storage ]; then
+    storage=$(cat /etc/rongyue-e5-storage)
+    card_type=MMC
+else
+    storage=sd
+    card_type=SD
+fi
+
+find_root() {
+    for entry in /sys/class/block/mmcblk*p*; do
+        name=${entry##*/}
+        disk=${name%p*}
+        [ -b "/dev/$name" ] || continue
+        [ "$(cat "/sys/class/block/$disk/device/type" 2>/dev/null)" = "$card_type" ] || continue
+        if [ "$storage" = emmc ]; then
+            case "$(cat "$entry/uevent")" in
+                *'PARTNAME=userdata'*) ;;
+                *) continue ;;
+            esac
+        fi
+        [ "$(/usr/sbin/blkid -p -s LABEL -o value "/dev/$name" 2>/dev/null)" = rongyue-e5 ] || continue
+        [ "$(/usr/sbin/blkid -p -s TYPE -o value "/dev/$name" 2>/dev/null)" = ext4 ] || continue
+        printf 'ROOT=/dev/%s\n' "$name" >> /conf/param.conf
+        echo "Rongyue E5: using $storage root /dev/$name." >/dev/kmsg
+        return 0
+    done
+    return 1
+}
+
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+    find_root && exit 0
+    sleep 1
+    attempt=$((attempt + 1))
+done
+echo "Rongyue E5: $storage root unavailable, rebooting." >/dev/kmsg
+sync
+reboot -f
