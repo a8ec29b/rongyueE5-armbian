@@ -90,3 +90,121 @@ diff --git a/drivers/unisoc_platform/sprd_disp/sprd_drm.c b/drivers/unisoc_platf
  #include <drm/clients/drm_client_setup.h>
  #include <drm/drm_fbdev_dma.h>
  #include <drm/drm_gem_dma_helper.h>
+diff --git a/drivers/unisoc_platform/sprd_disp/sprd_plane.c b/drivers/unisoc_platform/sprd_disp/sprd_plane.c
+--- a/drivers/unisoc_platform/sprd_disp/sprd_plane.c
++++ b/drivers/unisoc_platform/sprd_disp/sprd_plane.c
+@@ -132,29 +132,20 @@
+ 	.atomic_update = sprd_plane_atomic_update,
+ };
+ 
+-static void sprd_plane_reset(struct drm_plane *drm_plane)
+-{
+-	struct sprd_plane *plane = to_sprd_plane(drm_plane);
++static struct drm_plane_state *sprd_plane_atomic_create_state(struct drm_plane *plane)
++{
+ 	struct sprd_plane_state *state;
+ 
+-	DRM_INFO("%s()\n", __func__);
+-
+-	if (drm_plane->state) {
+-		__drm_atomic_helper_plane_destroy_state(drm_plane->state);
+-
+-		state = to_sprd_plane_state(drm_plane->state);
+-		memset(state, 0, sizeof(*state));
+-	} else {
+-		state = kzalloc(sizeof(*state), GFP_KERNEL);
+-		if (!state)
+-			return;
+-		drm_plane->state = &state->base;
+-	}
+-
+-	state->base.plane = drm_plane;
+-	state->base.zpos = plane->index;
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return ERR_PTR(-ENOMEM);
++
++	__drm_atomic_helper_plane_state_init(&state->base, plane);
++	state->base.zpos = to_sprd_plane(plane)->index;
+ 	state->base.alpha = 255;
+ 	state->base.pixel_blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
++
++	return &state->base;
+ }
+ 
+ static struct drm_plane_state *
+@@ -262,7 +253,7 @@
+ 	.update_plane = drm_atomic_helper_update_plane,
+ 	.disable_plane	= drm_atomic_helper_disable_plane,
+ 	.destroy = drm_plane_cleanup,
+-	.reset = sprd_plane_reset,
++	.atomic_create_state = sprd_plane_atomic_create_state,
+ 	.atomic_duplicate_state = sprd_plane_atomic_duplicate_state,
+ 	.atomic_destroy_state = sprd_plane_atomic_destroy_state,
+ 	.atomic_set_property = sprd_plane_atomic_set_property,
+diff --git a/drivers/unisoc_platform/sprd_disp/sprd_crtc.c b/drivers/unisoc_platform/sprd_disp/sprd_crtc.c
+--- a/drivers/unisoc_platform/sprd_disp/sprd_crtc.c
++++ b/drivers/unisoc_platform/sprd_disp/sprd_crtc.c
+@@ -369,32 +369,24 @@
+ 	kfree(to_sprd_crtc_state(state));
+ }
+ 
+-static void sprd_crtc_reset(struct drm_crtc *drm_crtc)
++static struct drm_crtc_state *sprd_crtc_atomic_create_state(struct drm_crtc *crtc)
+ {
+ 	struct sprd_crtc_state *state;
+ 
+-	DRM_INFO("%s()\n", __func__);
+-
+-	if (drm_crtc->state) {
+-		__drm_atomic_helper_crtc_destroy_state(drm_crtc->state);
+-
+-		state = to_sprd_crtc_state(drm_crtc->state);
+-		memset(state, 0, sizeof(*state));
+-	} else {
+-		state = kzalloc(sizeof(*state), GFP_KERNEL);
+-		if (!state)
+-			return;
+-		drm_crtc->state = &state->base;
+-	}
+-
+-	state->base.crtc = drm_crtc;
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return ERR_PTR(-ENOMEM);
++
++	__drm_atomic_helper_crtc_state_init(&state->base, crtc);
++
++	return &state->base;
+ }
+ 
+ static const struct drm_crtc_funcs sprd_crtc_funcs = {
+ 	.destroy	= sprd_crtc_cleanup,
+ 	.set_config	= drm_atomic_helper_set_config,
+ 	.page_flip	= drm_atomic_helper_page_flip,
+-	.reset 		= sprd_crtc_reset,
++	.atomic_create_state = sprd_crtc_atomic_create_state,
+ 	.atomic_duplicate_state	= sprd_crtc_atomic_duplicate_state,
+ 	.atomic_destroy_state	= sprd_crtc_atomic_destroy_state,
+ 	.enable_vblank	= sprd_crtc_enable_vblank,
+diff --git a/drivers/unisoc_platform/sprd_disp/dummy/dummy_crtc.c b/drivers/unisoc_platform/sprd_disp/dummy/dummy_crtc.c
+--- a/drivers/unisoc_platform/sprd_disp/dummy/dummy_crtc.c
++++ b/drivers/unisoc_platform/sprd_disp/dummy/dummy_crtc.c
+@@ -55,7 +55,7 @@
+ 	.update_plane = drm_atomic_helper_update_plane,
+ 	.disable_plane	= drm_atomic_helper_disable_plane,
+ 	.destroy = drm_plane_cleanup,
+-	.reset = drm_atomic_helper_plane_reset,
++	.atomic_create_state = drm_atomic_helper_plane_create_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+ };
+@@ -156,7 +156,7 @@
+ 	.destroy	= drm_crtc_cleanup,
+ 	.set_config	= drm_atomic_helper_set_config,
+ 	.page_flip	= drm_atomic_helper_page_flip,
+-	.reset		= drm_atomic_helper_crtc_reset,
++	.atomic_create_state = drm_atomic_helper_crtc_create_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_crtc_duplicate_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
+ 	.enable_vblank	= sprd_dummy_crtc_enable_vblank,
