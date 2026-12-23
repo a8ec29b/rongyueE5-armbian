@@ -1,0 +1,45 @@
+Subject: [PATCH] usb: musb: route E5 gadget disconnect through UDC core
+
+Keep the UDC connection state synchronized with the hardware on cable
+removal so the next VBUS event reasserts the D+ pullup. Use the public
+API in place of the private UDC layout from the vendor kernel.
+
+diff --git a/drivers/usb/musb/musb_sprd.c b/drivers/usb/musb/musb_sprd.c
+--- a/drivers/usb/musb/musb_sprd.c
++++ b/drivers/usb/musb/musb_sprd.c
+@@ -109,15 +109,6 @@
+ 
+ 	return state_names[state];
+ }
+-
+-struct sprd_usb_udc {
+-	struct usb_gadget_driver	*driver;
+-	struct usb_gadget		*gadget;
+-	struct device			dev;
+-	struct list_head		list;
+-	bool				vbus;
+-	bool				started;
+-};
+ 
+ struct musb_reg_info {
+ 	struct regmap		*regmap_ptr;
+@@ -1476,15 +1467,12 @@
+ 		usb_gadget_set_state(&musb->g, USB_STATE_ATTACHED);
+ 		glue->dr_mode = USB_DR_MODE_PERIPHERAL;
+ 	} else {
+-		struct sprd_usb_udc *sprd_udc = (struct sprd_usb_udc *)musb->g.udc;
+-		struct usb_gadget *gadget = &musb->g;
+ 		dev_info(glue->dev, "%s: turn off gadget %s\n", __func__, musb->g.name);
+ 
+-		if (sprd_udc)
+-			sprd_udc->vbus = false;
+-
+-		gadget->ops->pullup(gadget, 0);
+-			flush_delayed_work(&musb->gadget_work);
++		usb_udc_vbus_handler(&musb->g, false);
++		/* Complete the disconnect before dropping the runtime PM reference. */
++		usb_gadget_disconnect(&musb->g);
++		flush_delayed_work(&musb->gadget_work);
+ 
+ 		musb_sprd_release_all_request(musb);
+ 		usb_gadget_set_state(&musb->g, USB_STATE_NOTATTACHED);
