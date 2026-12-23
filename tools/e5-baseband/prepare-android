@@ -1,0 +1,59 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+if [[ $# != 5 || $3 != [ab] ]]; then
+    echo 'Usage: prepare-android MOUNTED_SUPER_DIR MOUNTED_RUNTIME MODEM_SLOT PROPERTY_TOOLS OUTPUT' >&2
+    exit 2
+fi
+stock=$(realpath "$1")
+runtime=$(realpath "$2")
+slot=$3
+property_tools=$(realpath "$4")
+android=$(realpath -m "$5")
+mkdir -m 0700 "$android"
+system=$stock/system_$slot/system
+vendor=$stock/vendor_$slot
+
+install -d "$android"/{system/bin,system/lib64,vendor/bin,vendor/lib64,vendor/etc,dev/__properties__,proc,linkerconfig,apex/com.android.runtime}
+cp -a "$runtime"/{bin,lib64} "$android/apex/com.android.runtime/"
+cp -a "$system/lib64/." "$android/system/lib64/"
+cp -a "$vendor/bin/"{modem_control,cp_diskserver,refnotify,sh,toybox_vendor,getprop,toolbox} "$android/vendor/bin/"
+cp -a "$vendor/lib64/"{libkernelbootcp.trusty.so,lib_crypto.so} "$android/vendor/lib64/"
+cp -a "$vendor/etc/"{modem_cp_info.xml,modem_sp_info.xml,modem_ch_info.xml,cp_dump_info.xml,ueventd.rc} "$android/vendor/etc/"
+ln -s /apex/com.android.runtime/bin/linker64 "$android/system/bin/linker64"
+touch "$android/linkerconfig/ld.config.txt"
+install -m 0755 "$property_tools/load-properties" "$android/load-properties"
+
+contexts=()
+for file in "$system/etc/selinux/plat_property_contexts" \
+    "$stock/system_ext_$slot/etc/selinux/system_ext_property_contexts" \
+    "$stock/product_$slot/etc/selinux/product_property_contexts" \
+    "$vendor/etc/selinux/vendor_property_contexts" \
+    "$stock/odm_$slot/etc/selinux/odm_property_contexts"; do
+    [[ ! -f $file ]] || contexts+=("$file")
+done
+"$property_tools/make-property-info" "$android/dev/__properties__/property_info" "${contexts[@]}"
+chmod 0444 "$android/dev/__properties__/property_info"
+
+python3 - "$stock" "$slot" "$android" <<'PY'
+from pathlib import Path
+import sys
+
+stock, slot, android = sys.argv[1:]
+values = {}
+for name in ('system_{}/system/build.prop', 'system_{}/system/etc/prop.default',
+             'system_ext_{}/etc/build.prop', 'product_{}/etc/build.prop',
+             'vendor_{}/build.prop', 'odm_{}/etc/build.prop'):
+    path = Path(stock) / name.format(slot)
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            if line and not line.startswith(('#', 'import ')) and '=' in line:
+                key, value = line.split('=', 1)
+                values[key.strip()] = value.strip()
+(Path(android) / 'factory.props').write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
+PY
+mount -t proc proc "$android/proc"
+trap 'umount "$android/proc"' EXIT
+export LD_LIBRARY_PATH=/apex/com.android.runtime/lib64/bionic:/system/lib64:/vendor/lib64
+chroot "$android" /load-properties /factory.props
+chroot "$android" /vendor/bin/getprop ro.vendor.radio.modemtype

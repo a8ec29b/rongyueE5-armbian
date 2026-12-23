@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile Rongyue E5 cellular data after a lost connection
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

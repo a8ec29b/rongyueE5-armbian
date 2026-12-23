@@ -1,0 +1,16 @@
+[Unit]
+Description=Rongyue E5 Android baseband runtime
+After=systemd-udevd.service
+Before=ModemManager.service
+ConditionPathExists=/var/lib/e5-baseband/android/vendor/bin/modem_control
+
+[Service]
+Type=notify
+NotifyAccess=all
+PrivateMounts=yes
+RuntimeDirectory=e5-baseband
+ExecStart=/usr/lib/e5-baseband/start
+TimeoutStartSec=140s
+
+[Install]
+WantedBy=multi-user.target

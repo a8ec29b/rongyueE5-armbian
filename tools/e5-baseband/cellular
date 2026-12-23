@@ -1,0 +1,221 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+
+PREFERENCES = Path('/var/lib/e5-infoscreen/cellular.json')
+CARD = Path('/sys/module/sipc_wwan/parameters/card')
+LINK = Path('/run/e5-baseband/cellular-link')
+REGISTERED = ('home', 'roaming')
+
+
+def preferences():
+    try:
+        fd = os.open(PREFERENCES, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('Expected regular cellular preferences file')
+        state = json.loads(stream.read(4096))
+    slot, data, roaming, apn = (state[key] for key in ('sim_slot', 'mobile_data', 'data_roaming', 'cellular_apn'))
+    if type(slot) is not int or slot not in (1, 2) or type(data) is not bool or type(roaming) is not bool:
+        raise ValueError('Invalid cellular preferences')
+    if not isinstance(apn, str) or not re.fullmatch(r'[a-zA-Z0-9.-]{0,100}', apn):
+        raise ValueError('Invalid cellular APN')
+    return slot - 1, data, roaming, apn
+
+
+def run(*args, timeout=20):
+    return subprocess.run(args, check=True, timeout=timeout, stdout=subprocess.PIPE, text=True).stdout
+
+
+def modem_paths():
+    return json.loads(run('mmcli', '-J', '-L')).get('modem-list', [])
+
+
+def modem():
+    for _ in range(30):
+        paths = modem_paths()
+        if paths:
+            return paths[0]
+        time.sleep(2)
+    raise ValueError('ModemManager did not discover the E5 modem')
+
+
+def modem_status(path):
+    return json.loads(run('mmcli', '-m', path, '-J'))['modem']
+
+
+def registration(info):
+    network = info.get('3gpp', {})
+    return network.get('registration-state'), network.get('operator-code')
+
+
+def start_registration(path, info):
+    current, _ = registration(info)
+    if info['generic']['state'] == 'enabled' and current in ('idle', 'unknown'):
+        # mmcli uses an empty operator ID for this automatic selection request.
+        run('mmcli', '-m', path, '--3gpp-register-home', '--timeout=45', timeout=50)
+
+
+def wait_for_registration(path, info):
+    # The modem can briefly report home before LTE/NR registration settles.
+    previous = None
+    for _ in range(8):
+        current = registration(info)
+        if current == previous and current[0] in REGISTERED:
+            return current
+        previous = current
+        time.sleep(5)
+        info = modem_status(path)
+    return None
+
+
+def clear_network():
+    if LINK.exists() and LINK.read_text() == 'null':
+        return
+    for iface in Path('/sys/class/net').glob('sipa_eth*'):
+        run('ip', '-4', 'route', 'flush', 'dev', iface.name, 'proto', '99')
+        run('ip', '-4', 'addr', 'flush', 'dev', iface.name, 'scope', 'global')
+        subprocess.run(['resolvectl', 'revert', iface.name], capture_output=True, timeout=5)
+    LINK.write_text('null')
+
+
+def disconnect(path, info):
+    try:
+        if info['generic']['state'] in ('connected', 'connecting'):
+            run('mmcli', '-m', path, '--simple-disconnect')
+    finally:
+        clear_network()
+
+
+def bearer_status(path):
+    return json.loads(run('mmcli', '-b', path, '-J'))['bearer']
+
+
+def active_bearer(info, apn, roaming):
+    if info['generic']['state'] != 'connected':
+        return None
+    for path in info['generic'].get('bearers', []):
+        bearer = bearer_status(path)
+        props = bearer['properties']
+        if (bearer['status']['connected'] == 'yes'
+                and (not apn or props['apn'].lower() == apn.lower())
+                and props['roaming'] == ('allowed' if roaming else 'forbidden')
+                and props['ip-type'] == 'ipv4'):
+            return path, bearer
+    return None
+
+
+def apply(state):
+    card, data, roaming, apn = state
+    loaded_card = int(CARD.read_text()) if CARD.exists() else None
+    if loaded_card != card:
+        paths = modem_paths() if loaded_card is not None else []
+        if paths:
+            disconnect(paths[0], modem_status(paths[0]))
+        else:
+            clear_network()
+        run('systemctl', 'stop', 'ModemManager.service')
+        try:
+            if loaded_card is not None:
+                run('rmmod', 'sipc_wwan')
+            run('modprobe', 'sipc_wwan', f'card={card}', 'tx_gap_ms=50')
+            run('udevadm', 'trigger', '--action=change', '--subsystem-match=net', '--sysname-match=sipa_eth*')
+            run('udevadm', 'settle', '--timeout=15')
+        finally:
+            run('systemctl', 'start', 'ModemManager.service')
+    try:
+        path = modem()
+        info = modem_status(path)
+    except (ValueError, subprocess.SubprocessError):
+        clear_network()
+        raise
+    if info['generic']['state'] == 'disabled':
+        run('mmcli', '-m', path, '--enable', '--timeout=45', timeout=50)
+        info = modem_status(path)
+    if not data:
+        disconnect(path, info)
+        start_registration(path, info)
+        return
+
+    current, _ = registration(info)
+    if current == 'roaming' and not roaming:
+        disconnect(path, info)
+        return
+    if current in REGISTERED:
+        active = active_bearer(info, apn, roaming)
+        if active and LINK.exists() and LINK.read_text() == link_config(*active):
+            return
+    disconnect(path, info)
+    start_registration(path, info)
+    network = wait_for_registration(path, modem_status(path))
+    if network is None or preferences() != state:
+        return
+    registered_as, operator = network
+    if registered_as == 'roaming' and not roaming:
+        print(f'SIM {card + 1}: registered on {operator}, data roaming disabled')
+        return
+    connect = ['ip-type=ipv4', 'allow-roaming=' + ('yes' if roaming else 'no')]
+    if apn:
+        connect.append('apn=' + apn)
+    try:
+        reply = run('mmcli', '-J', '-m', path, '--simple-connect=' + ','.join(connect), '--timeout=90', timeout=95)
+        bearer_path = re.search(r'/org/freedesktop/ModemManager1/Bearer/\d+', reply)
+        if bearer_path is None:
+            raise ValueError('ModemManager did not return a bearer')
+        bearer_path = bearer_path[0]
+        bearer = bearer_status(bearer_path)
+        if bearer['status']['connected'] != 'yes' or preferences() != state:
+            disconnect(path, modem_status(path))
+            return
+        configure_network(bearer_path, bearer)
+        if bearer_status(bearer_path)['status']['connected'] != 'yes':
+            clear_network()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        clear_network()
+        disconnect(path, modem_status(path))
+        raise
+
+
+def link_config(path, bearer):
+    return json.dumps([path, bearer['status']['interface'], bearer['ipv4-config']], sort_keys=True)
+
+
+def configure_network(path, bearer):
+    iface = bearer['status']['interface']
+    if not re.fullmatch(r'sipa_eth\d+', iface):
+        raise ValueError('Unexpected WWAN interface')
+    config = bearer['ipv4-config']
+    # Record the link before touching it so partial setup can be cleared.
+    LINK.write_text(link_config(path, bearer))
+    run('ip', 'link', 'set', iface, 'up')
+    run('ip', '-4', 'addr', 'replace', f"{config['address']}/{config['prefix']}", 'dev', iface)
+    route = ['ip', '-4', 'route', 'replace', 'default', 'dev', iface, 'proto', '99', 'metric', '700']
+    if config['gateway'] not in ('', '--'):
+        route.extend(('via', config['gateway'], 'onlink'))
+    run(*route)
+    dns = [address for address in config['dns'] if address != '--']
+    if dns:
+        run('resolvectl', 'dns', iface, *dns)
+        run('resolvectl', 'default-route', iface, 'yes')
+    print(f'Mobile data connected on {iface}')
+
+
+if __name__ == '__main__':
+    try:
+        state = preferences()
+        if len(sys.argv) == 2 and sys.argv[1] == 'card':
+            if state is not None:
+                print(state[0])
+        elif state is not None:
+            apply(state)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))
