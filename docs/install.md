@@ -120,4 +120,6 @@ Jetfi 启动时曾停在仅限紧急呼叫。服务会重新请求自动选网�
 
 eMMC 实机的 RTC 能在系统运行时触发闹钟。USB NCM 接着电脑时，`s2idle` 在 `64a00000.usb` 返回 `-EBUSY`，内核日志出现 `Abort PM suspend in device mode!!`。USB 重新枚举后 SSH 与联通数据恢复。
 
-USB 低功耗候选启用了 `CONFIG_MUSB_SPRD_LOWPOWER`。在设备树缺少低功耗所需时钟或寄存器定义时，驱动沿用原有的挂起条件。候选在独立分支通过现有 `build.yml` 的 `verify_image=true` 构建，镜像和启动包的 SHA-256 校验通过，构建产物的内核配置包含低功耗选项。完整内核、模块和镜像沿用该工作流，面板包及小型辅助工具可本地构建。当前可靠的远程恢复通道只有 USB NCM，候选等待有独立恢复通道的真机试启动。挂起恢复和电池供电下的整机深睡功耗待实测。 [USB 低功耗镜像构建](https://github.com/a8ec29b/rongyueE5-armbian/actions/runs/51225513286)
+拔线后插回电脑时，E5 应重新枚举。在一次正常启动的实机日志中，E5 收到了 VBUS 恢复通知且判定可以传输数据，MUSB 运行时恢复后却没有重新接通 D+。试验用相同的 VBUS 断开和接入通知再次复现：正常启动进入 gadget 的重连路径但主机未枚举，LK 充电启动则在识别数据线之前就进入纯充电分支。
+
+USB 候选通过 UDC 核心断开 gadget，让物理上拉与内核连接状态同步。Armbian 启动后，每次接入都由 PHY 判断线缆能否传输数据。候选启用 `CONFIG_MUSB_SPRD_LOWPOWER`，设备树缺少所需时钟或寄存器定义时沿用原挂起条件。完整镜像和启动包已通过 GitHub Actions 构建与 SHA-256 校验。候选的实机重新枚举、系统挂起恢复和电池供电深睡功耗仍待验证。 [USB 候选镜像构建](https://github.com/a8ec29b/rongyueE5-armbian/actions/runs/51251552518)
