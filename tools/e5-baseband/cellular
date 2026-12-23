@@ -13,6 +13,8 @@ PREFERENCES = Path('/var/lib/e5-infoscreen/cellular.json')
 CARD = Path('/sys/module/sipc_wwan/parameters/card')
 LINK = Path('/run/e5-baseband/cellular-link')
 REGISTERED = ('home', 'roaming')
+PROFILE_APNS = {('45412', 'jetfi mobile'): 'cmhk'}
+OPERATOR_APNS = {'46006': '3gnet'}
 
 
 def preferences():
@@ -56,6 +58,20 @@ def modem_status(path):
 def registration(info):
     network = info.get('3gpp', {})
     return network.get('registration-state'), network.get('operator-code')
+
+
+def resolve_apn(info):
+    initial = info.get('3gpp', {}).get('eps', {}).get('initial-bearer', {})
+    apn = initial.get('settings', {}).get('apn', '')
+    if re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]{0,99}', apn):
+        return apn
+
+    path = info['generic'].get('sim', '')
+    if not path.startswith('/org/freedesktop/ModemManager1/SIM/'):
+        return None
+    sim = json.loads(run('mmcli', '-i', path, '-J'))['sim']['properties']
+    code, name = sim.get('operator-code'), sim.get('operator-name', '').strip().casefold()
+    return PROFILE_APNS.get((code, name)) or OPERATOR_APNS.get(code)
 
 
 def start_registration(path, info):
@@ -151,7 +167,8 @@ def apply(state):
         disconnect(path, info)
         return
     if current in REGISTERED:
-        active = active_bearer(info, apn, roaming)
+        selected_apn = apn or resolve_apn(info)
+        active = active_bearer(info, selected_apn, roaming) if selected_apn else None
         if active and LINK.exists() and LINK.read_text() == link_config(*active):
             return
     disconnect(path, info)
@@ -163,9 +180,12 @@ def apply(state):
     if registered_as == 'roaming' and not roaming:
         print(f'SIM {card + 1}: registered on {operator}, data roaming disabled')
         return
+    selected_apn = apn or resolve_apn(modem_status(path))
+    if not selected_apn:
+        print(f'SIM {card + 1}: registered on {operator}; set the APN in cellular settings')
+        return
     connect = ['ip-type=ipv4', 'allow-roaming=' + ('yes' if roaming else 'no')]
-    if apn:
-        connect.append('apn=' + apn)
+    connect.append('apn=' + selected_apn)
     try:
         reply = run('mmcli', '-J', '-m', path, '--simple-connect=' + ','.join(connect), '--timeout=90', timeout=95)
         bearer_path = re.search(r'/org/freedesktop/ModemManager1/Bearer/\d+', reply)

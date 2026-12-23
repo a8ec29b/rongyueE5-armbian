@@ -102,7 +102,9 @@ ModemManager 端口白名单已部署。SIPC 模块需明确传入 `card=0` 或 
 
 信息屏的「设置 → 蜂窝网络」把数据卡、移动数据开关和每卡的 APN、漫游开关写入 `/var/lib/e5-infoscreen/cellular.json`。基带启动时读取上次保存的卡槽。`e5-cellular.service` 保持所选卡的射频开启，移动数据打开时等待注册稳定后拨号。`e5-cellular.path` 应用设置变更，`e5-cellular.timer` 在系统醒着时每约两分钟检查承载，并在掉线后清理 SIPA 路由和 DNS、重试连接。漫游拨号受所选卡的设置控制。
 
-充电启动修复后，联通卡曾在 `46001` 上从 `home` 转为 `roaming`，原数据承载随即断开。联通卡被报为漫游的原因、重启后的自动拨号及实际 HTTPS 待实机复核。排查时对照所选卡的 AT 端口和 `CEREG`、`C5GREG` 注册状态，结合 `journalctl -b -u e5-baseband -u ModemManager -u e5-cellular` 判断是哪一路报了漫游。
+APN 可以手填。留空时，服务优先使用基带报告的初始 EPS APN，再用 SIM 的归属运营商标识查内置表。`JetFi Mobile`（`45412`）匹配 `cmhk`，联通测试卡（`46006`）匹配 `3gnet`。漫游时用 SIM 的归属标识查表。缺少匹配时保留注册状态，日志提示手动填写 APN。
+
+充电启动修复后，联通卡曾在 `46001` 上从 `home` 转为 `roaming`，原数据承载随即断开。排查时对照所选卡的 AT 端口和 `CEREG`、`C5GREG` 注册状态，结合 `journalctl -b -u e5-baseband -u ModemManager -u e5-cellular` 判断是哪一路报了漫游。Jetfi 在 `46000` 上注册成功但曾因 APN 为空无法拨号。补上 `cmhk` 后，绑定 `sipa_eth8` 的 HTTPS 返回 200。
 
 ### 双卡漫游实测
 
