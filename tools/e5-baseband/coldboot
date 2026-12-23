@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Prepare a verified, private NR/CH-only startup copy of the recipient's loader.
+
+The vendor boot predicate checks the already-running PM channel. On an E5
+charger boot that skips NR/CH, bypass that predicate and select only LOAD_CP
+(2) and LOAD_CH (32). Keep the live PM processor untouched. No firmware,
+radio NV, boot partition, boot-control or original executable is modified.
+"""
+import errno
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+PATCHER = '/usr/lib/e5-baseband/modem-loader-patch'
+
+
+def requires_cold_start(commandline, port='/dev/stty_nr1'):
+    if not re.search(r'(^|\s)(sprdboot|androidboot)\.mode=charger(\s|$)', commandline):
+        return False
+    if not re.search(r'(^|\s)modem=shutdown(\s|$)', commandline):
+        raise ValueError('unexpected modem boot state; refusing a selective load')
+    try:
+        descriptor = os.open(port, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as error:
+        if error.errno in (errno.ENODEV, errno.ENOENT):
+            return True
+        raise ValueError('cannot establish that CP is offline: ' + str(error)) from error
+    os.close(descriptor)
+    return False
+
+
+def prepare(android, commandline):
+    if not requires_cold_start(commandline):
+        return '/vendor/bin/modem_control'
+    source = android / 'vendor/bin/modem_control'
+    target = android / 'tmp/e5-coldboot'
+    target.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise ValueError('cold-start staging directory must not be a symlink')
+    target.chmod(0o755)
+    descriptor, name = tempfile.mkstemp(prefix='.modem_control.', dir=target)
+    try:
+        os.close(descriptor)
+        result = subprocess.run([PATCHER, 'patch', str(source), name],
+                                capture_output=True, text=True, timeout=15)
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or 'loader ABI could not be verified')
+        # The helper verifies the complete copy. Publish only after it succeeds.
+        os.chmod(name, 0o755)
+        os.replace(name, target / 'modem_control')
+    finally:
+        if os.path.exists(name):os.unlink(name)
+    return '/tmp/e5-coldboot/modem_control'
+
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) != 3:
+            raise ValueError('usage: e5-modem-coldboot ANDROID_ROOT CMDLINE_FILE')
+        print(prepare(Path(sys.argv[1]), Path(sys.argv[2]).read_text().replace('\0', ' ')))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print('cold modem startup refused: ' + str(error), file=sys.stderr)
+        sys.exit(1)

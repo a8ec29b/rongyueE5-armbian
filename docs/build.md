@@ -7,7 +7,7 @@
 | APT 包 | 每周一 02:17 | 每周一 10:17 | `apt` Release |
 | 系统镜像与 LK 启动文件 | 每月 1 日 02:43 | 每月 1 日 10:43 | `image-<构建版本>` Release |
 
-在 Actions 手动运行 **Build Rongyue E5 Armbian** 默认构建并更新 APT 源。手动选用 `verify_image` 时，完整镜像作为该次 Actions 运行的 artifact 提供。月度 Release 由月度定时任务发布。一次镜像构建为 TF 和 eMMC 安装提供同一套文件，eMMC 安装器从系统镜像提取 ext4 根分区。
+在 Actions 手动运行 **Build Rongyue E5 Armbian** 默认构建并更新 APT 源。手动选用 `verify_image` 时，完整镜像作为该次 Actions 运行的 artifact 提供。在默认分支选择 `publish_image` 会构建完整镜像并发布正式 Release。月度定时任务也会发布镜像。完整安装包 `rongyue-e5-install-<构建版本>.tar` 包含系统镜像、LK 启动包、安装指南、构建清单和校验和。TF 与 eMMC 安装共用一套文件。eMMC 安装器从系统镜像提取 ext4 根分区。
 
 每次运行读取 kernel.org 的最新稳定版本并锁住 Git 标签指向的提交。新版本若与板级补丁不兼容，构建会报错，已有 APT 索引和镜像仍可使用。更新补丁时需要继续核对 SD、面板、USB、PMIC 和模块的配置。可用 `xz -dc userpatches/kernel/rongyue-e5/0001-sprd-e5-port.patch.xz` 查看板级补丁。
 

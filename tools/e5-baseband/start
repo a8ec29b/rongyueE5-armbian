@@ -1,0 +1,109 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+base=/var/lib/e5-baseband
+runtime=/run/e5-baseband
+android=$base/android
+. /etc/e5-baseband.conf
+case "$MODEM_SLOT:$DATA_CARD" in
+    [ab]:[01]) ;;
+    *) echo 'MODEM_SLOT must be a or b and DATA_CARD must be 0 or 1' >&2; exit 2 ;;
+esac
+
+for module in sprd_time_sync sprd_time_sync_ch sprd_time_sync_cp sipa_core sipa_dele \
+    sipa_eth spipe spool sipx sprd_modem_loader sprd_cp_dump sbuf_bridge sblock_bridge; do
+    modprobe "$module"
+done
+
+# Keep Android's device node ownership inside the service mount namespace.
+mount -t tmpfs -o mode=0755 tmpfs "$android/dev"
+mount -t tmpfs -o mode=0755 tmpfs "$android/tmp"
+mount -t proc proc "$android/proc"
+mount -t sysfs sysfs "$android/sys"
+install -d "$android/dev"/{socket,block/by-name,__properties__}
+
+android_node() {
+    local source=$1 target=$2 mode=$3 uid=$4 type major minor
+    read -r major minor < <(stat -Lc '%t %T' "$source")
+    type=c
+    if [[ -b $source ]]; then type=b; fi
+    mknod -m "$mode" "$target" "$type" "$((16#$major))" "$((16#$minor))"
+    chown "$uid:$uid" "$target"
+}
+
+for node in null zero random urandom; do
+    android_node "/dev/$node" "$android/dev/$node" 0666 0
+done
+for node in modem chsys cp_dump trusty-ipc-dev0 sprd_time_sync snv_nr sctl_ch stime_ch spipe_nr2 spipe_nr8; do
+    android_node "/dev/$node" "$android/dev/$node" 0660 1000
+done
+for node in sctl_pm modemwdtirq; do
+    if [[ -e /dev/$node ]]; then android_node "/dev/$node" "$android/dev/$node" 0660 1000; fi
+done
+
+for path in /sys/class/block/mmcblk0p*/uevent; do
+    partition=$(sed -n 's/^PARTNAME=//p' "$path")
+    device=${path%/uevent}
+    case "$partition" in
+        nr_*|pm_sys*|ch_sys*|miscdata) ;;
+        *) continue ;;
+    esac
+    android_node "/dev/${device##*/}" "$android/dev/block/by-name/$partition" 0660 1000
+done
+other=b
+[[ $MODEM_SLOT != b ]] || other=a
+for partition in nr_modem nr_phy nr_deltanv nr_fixnv1 nr_fixnv2; do
+    if [[ -b $android/dev/block/by-name/${partition}_${MODEM_SLOT} ]]; then
+        ln -sfn "${partition}_${MODEM_SLOT}" "$android/dev/block/by-name/${partition}_${other}"
+    fi
+done
+
+{
+    printf 'androidboot.slot_suffix=_%s sprdboot.slot_suffix=_%s ' "$MODEM_SLOT" "$MODEM_SLOT"
+    tr -d '\000' </proc/device-tree/chosen/bootargs |
+        sed -E 's/(android|sprd)boot\.slot_suffix=_[ab]//g'
+} >"$runtime/cmdline"
+mount --bind "$runtime/cmdline" "$android/proc/cmdline"
+mount --bind "$base/properties" "$android/dev/__properties__"
+
+# The vendor process uses these global sysfs interfaces after dropping UID.
+for path in /sys/power/wake_lock /sys/power/wake_unlock /sys/devices/platform/soc/*/*sipa-dele*/sipa_dele_reset; do
+    if [[ -e $path ]]; then chmod 0666 "$path"; fi
+done
+
+/usr/lib/e5-baseband/log-socket "$android/dev/socket/logdw" "$runtime/modem-alive" &
+export LD_LIBRARY_PATH=/apex/com.android.runtime/lib64/bionic:/system/lib64:/vendor/lib64
+for ((i=0; i<100; i++)); do
+    [[ ! -S $android/dev/socket/logdw ]] || break
+    sleep 0.02
+done
+test -S "$android/dev/socket/logdw"
+
+chroot "$android" /vendor/bin/cp_diskserver &
+chroot "$android" /vendor/bin/refnotify &
+modem_exe=$(/usr/lib/e5-baseband/coldboot "$android" "$runtime/cmdline")
+if [[ $modem_exe != /vendor/bin/modem_control ]]; then
+    echo "Starting NR/CH after charger boot"
+fi
+chroot "$android" "$modem_exe" &
+modem_pid=$!
+
+for ((i=0; i<90; i++)); do
+    [[ ! -e $runtime/modem-alive ]] || break
+    kill -0 "$modem_pid"
+    sleep 1
+done
+test -e "$runtime/modem-alive"
+configured_card=$(/usr/lib/e5-baseband/cellular card) || configured_card=
+DATA_CARD=${configured_card:-$DATA_CARD}
+modprobe sipc_wwan card="$DATA_CARD" tx_gap_ms=50
+for ((i=0; i<20; i++)); do
+    [[ ! -e /dev/wwan0at0 ]] || break
+    sleep 1
+done
+test -e /dev/wwan0at0
+udevadm trigger --action=change --subsystem-match=net --sysname-match='sipa_eth*'
+udevadm settle --timeout=15
+systemd-notify --ready
+wait "$modem_pid"
