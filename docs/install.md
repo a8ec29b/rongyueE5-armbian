@@ -67,7 +67,7 @@
 
 原厂 `super` 的 ODM 包含 E5 的 WCN 和 GNSS 固件。通过只读映射取用同机固件后，Linux 7.4 已注册 `wlan0`。厂商固件留在设备上。已通过 WPA2 关联并从电脑经无线网络 SSH 到 E5。E5 热点功能仍待验证。
 
-原版 `wcn_bsp` 在探测未完成时卸载会触发 SDIO 警告，且有卸载后访问 misc 设备和重复释放 SDIO 公用中断唤醒源的问题。`codex/e5-wcn-teardown` 的试验模块在 eMMC 实机通过三轮提前卸载，以及三轮完整的 WLAN 加载、`wlan0` 注册和 WCN 卸载。每轮先卸载 WLAN 和自动加载的蓝牙依赖，再卸载 `wcn_bsp`。试验模块也通过了 WPA2 关联、双机 ping 和 Wi-Fi SSH。蓝牙功能仍待验证。
+原版 `wcn_bsp` 在探测未完成时卸载会触发 SDIO 警告，且有卸载后访问 misc 设备和重复释放 SDIO 公用中断唤醒源的问题。`codex/e5-wcn-teardown` 的试验模块在 eMMC 实机通过三轮提前卸载，以及三轮完整的 WLAN 加载、`wlan0` 注册和 WCN 卸载。每轮先卸载 WLAN 和自动加载的蓝牙依赖，再卸载 `wcn_bsp`。本地构建的试验模块也通过了 WPA2 关联、双机 ping 和 Wi-Fi SSH。GitHub Actions 打包成功。使用打包产物复测时，卸载已关联过热点的 WLAN 后，E5 的 USB 仍可枚举并响应 ping，但 SSH 握手超时，未能取回新的内核日志。需要恢复设备管理连接后继续复测，确认复测中断的原因。蓝牙功能仍待验证。
 
 蜂窝需要同机的 Android vendor 用户态和 E5 的 Unisoc ModemManager。原厂 vendor 有 `modem_control` 和 `cp_diskserver`。上游的提取流程还使用 bionic 与运行中 Android 的属性区。在 eMMC 安装上，Android 的 `userdata` 已用于 Armbian 根分区，应先从已有的同机备份查找 Android 运行时。 [上游提取脚本](https://github.com/sprd-linux-devs/e5-linux/blob/3dd5ded2aa645882face21169bce154d44a06388/rootfs/extract-android-vendor.sh)
 
