@@ -1,0 +1,81 @@
+Subject: [PATCH] usb: musb: detect the attached cable after E5 charger boot
+
+Stock LK can pass sprdboot.mode=charger even when Armbian starts its
+normal userspace. Classify each VBUS attach through the PHY rather
+than retaining that boot-time hint for the entire Linux session.
+
+diff --git a/drivers/usb/musb/musb_sprd.c b/drivers/usb/musb/musb_sprd.c
+--- a/drivers/usb/musb/musb_sprd.c
++++ b/drivers/usb/musb/musb_sprd.c
+@@ -189,8 +189,6 @@
+ 	bool				use_singlefifo;
+ 	bool				use_pdhub_c2c;
+ };
+-
+-static int boot_charging;
+ 
+ /*
+  * musb_sprd has a "slave" mode in which it hands the port over to the SPRD
+@@ -1048,32 +1046,6 @@
+ 	return glue->chg_type;
+ }
+ 
+-static void musb_sprd_charger_mode(void)
+-{
+-	struct device_node *np;
+-	const char *cmd_line, *s;
+-	int ret = 0;
+-
+-	np = of_find_node_by_path("/chosen");
+-	if (!np)
+-		return;
+-
+-	ret = of_property_read_string(np, "bootargs", &cmd_line);
+-	if (ret < 0)
+-		return;
+-
+-	s = strstr(cmd_line, "androidboot.mode=charger");
+-	if (s != NULL)
+-		boot_charging = 1;
+-	else {
+-		s = strstr(cmd_line, "sprdboot.mode=charger");
+-		if (s != NULL)
+-			boot_charging = 1;
+-		else
+-			boot_charging = 0;
+-	}
+-}
+-
+ static void sprd_musb_reset_context(struct musb *musb)
+ {
+ 	int i;
+@@ -1676,12 +1648,6 @@
+ 
+ 	switch (glue->chg_state) {
+ 	case USB_CHG_STATE_UNDETECT:
+-		if (boot_charging) {
+-			dev_info(glue->dev, "boot charging mode enter!\n");
+-			glue->charging_mode = true;
+-			glue->xceiv->last_event = USB_EVENT_CHARGER;
+-			break;
+-		}
+ 		glue->chg_state = USB_CHG_STATE_DETECT;
+ 		fallthrough;
+ 	case USB_CHG_STATE_DETECT:
+@@ -1881,7 +1847,7 @@
+ 		}
+ 	}
+ 
+-	if (glue->charging_mode || boot_charging) {
++	if (glue->charging_mode) {
+ 		dev_info(glue->dev, "don't need start sm_work in charging mode\n");
+ 		return;
+ 	}
+@@ -2491,7 +2457,6 @@
+ 	if (ret)
+ 		dev_warn(glue->dev, "failed to create musb attributes\n");
+ 
+-	musb_sprd_charger_mode();
+ 	atomic_set(&glue->musb_runtime_suspended, 0);
+ 
+ 	musb_sprd_ext_event_notify(glue);
