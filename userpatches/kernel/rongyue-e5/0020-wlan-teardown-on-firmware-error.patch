@@ -1,0 +1,53 @@
+Subject: [PATCH] sprd-wlan: finish removal after firmware restart fails
+
+After wlan0 closes, firmware commands can be blocked and the power-on
+attempt in sprd_iface_remove() can fail at version sync. The platform
+remove callback cannot abort removal. Returning early leaves the WLAN
+misc device on the global list even after the module is freed, and
+subsequent WCN sysfs removal can fault in misc_deregister().
+
+Always release host registrations. Only drop a power reference in
+remove if its acquisition succeeded, and stop Marlin if post-start
+initialization or version sync fails during acquisition.
+
+diff --git a/drivers/unisoc_platform/sprd_wlan_combo/common/hif.h b/drivers/unisoc_platform/sprd_wlan_combo/common/hif.h
+index 4205e79..ab230f0 100644
+--- a/drivers/unisoc_platform/sprd_wlan_combo/common/hif.h
++++ b/drivers/unisoc_platform/sprd_wlan_combo/common/hif.h
+@@ -309,6 +309,7 @@ static inline int sprd_hif_power_on(struct sprd_hif *hif)
+ 	}
+ 
+ 	if (sprd_hif_post_init(hif)) {
++		stop_marlin(MARLIN_WIFI);
+ 		atomic_sub(1, &hif->power_cnt);
+ 		return -ENODEV;
+ 	}
+@@ -325,6 +326,8 @@ static inline int sprd_hif_power_on(struct sprd_hif *hif)
+ 			wl_info("%s cmd_sync error but return true\n", __func__);
+ 			return 0;
+ 		}
++		sprd_hif_post_deinit(hif);
++		stop_marlin(MARLIN_WIFI);
+ 		atomic_sub(1, &hif->power_cnt);
+ 		return -EIO;
+ 	}
+diff --git a/drivers/unisoc_platform/sprd_wlan_combo/common/iface.c b/drivers/unisoc_platform/sprd_wlan_combo/common/iface.c
+index 8bbc834..db812da 100755
+--- a/drivers/unisoc_platform/sprd_wlan_combo/common/iface.c
++++ b/drivers/unisoc_platform/sprd_wlan_combo/common/iface.c
+@@ -1836,12 +1836,12 @@ int sprd_iface_remove(struct platform_device *pdev)
+ 	int ret;
+ 
+ 	ret = sprd_iface_set_power(hif, true);
+-	if (ret)
+-		return ret;
+ 
++	/* Host registrations must be released even if the firmware is down. */
+ 	iface_notify_deinit(priv);
+ 	iface_core_deinit(priv);
+-	sprd_iface_set_power(hif, false);
++	if (!ret)
++		sprd_iface_set_power(hif, false);
+ 	sprd_hif_deinit(hif);
+ 	sprd_core_free(priv);
+ 	iface_set_priv(NULL);

@@ -1,0 +1,135 @@
+Subject: [PATCH] wcn: stop the SDIO interrupt worker before releasing it
+
+Publish the stop flag before waking the interrupt thread. Retain a
+task reference until kthread_stop() joins it. Unwind failed setup
+and let wakeup_source_unregister() free the wakeup source once.
+
+diff --git a/drivers/unisoc_platform/sprdwcn/sleep/sdio_int.c b/drivers/unisoc_platform/sprdwcn/sleep/sdio_int.c
+--- a/drivers/unisoc_platform/sprdwcn/sleep/sdio_int.c
++++ b/drivers/unisoc_platform/sprdwcn/sleep/sdio_int.c
+@@ -25,6 +25,7 @@
+ #include <linux/irq.h>
+ #include <linux/interrupt.h>
+ #include <linux/kthread.h>
++#include <linux/sched/task.h>
+ #include <misc/marlin_platform.h>
+ #include <linux/module.h>
+ #include <linux/spinlock.h>
+@@ -42,6 +43,7 @@
+ 
+ static atomic_t flag_pub_int_done;
+ static bool sdio_power_notify;
++static bool pub_int_stopping;
+ 
+ static inline int sdio_pub_int_clr0(unsigned char int_sts0)
+ {
+@@ -102,6 +104,8 @@
+ 		 */
+ 		(void)wait_for_completion_interruptible(
+ 			&(sdio_int.pub_int_completion));
++		if (READ_ONCE(pub_int_stopping))
++			break;
+ 
+ 		ret = sprdwcn_bus_aon_readb(sdio_int.pub_int_sts0,
+ 			&(pub_int_sts0.reg));
+@@ -159,17 +163,14 @@
+ static struct task_struct *pub_int_handle_task;
+ static int sdio_isr_handle_init(void)
+ {
+-	if (!pub_int_handle_task)
+-		pub_int_handle_task = kthread_create(pub_int_handle_thread,
+-			NULL, "pub_int_handle_thread");
+-	if (pub_int_handle_task) {
+-		wake_up_process(pub_int_handle_task);
+-		return 0;
+-	}
+-
+-	WCN_INFO("%s ok!\n", __func__);
+-
+-	return -1;
++	pub_int_handle_task = kthread_create(pub_int_handle_thread, NULL,
++					"pub_int_handle_thread");
++	if (IS_ERR(pub_int_handle_task))
++		return PTR_ERR(pub_int_handle_task);
++
++	get_task_struct(pub_int_handle_task);
++	wake_up_process(pub_int_handle_task);
++	return 0;
+ }
+ 
+ static int sdio_pub_int_register(int irq)
+@@ -297,47 +298,55 @@
+ 
+ int sdio_pub_int_init(int irq)
+ {
++	int ret;
++
+ 	sdio_int.cp_slp_ctl = get_cp_slp_ctl_reg();
+ 	sdio_int.ap_int_cp0 = REG_AP_INT_CP0;
+ 	sdio_int.pub_int_en0 = REG_PUB_INT_EN0;
+ 	sdio_int.pub_int_clr0 = REG_PUB_INT_CLR0;
+ 	sdio_int.pub_int_sts0 = REG_PUB_INT_STS0;
+ 
+-	sdio_int.pub_int_wakelock =
+-		kmalloc(sizeof(struct wakeup_source), GFP_KERNEL);
+-	if (!(sdio_int.pub_int_wakelock))
++	sdio_int.pub_int_wakelock = wakeup_source_register(NULL, "pub_int_wakelock");
++	if (!sdio_int.pub_int_wakelock)
+ 		return -ENOMEM;
+ 
+ 	atomic_set(&flag_pub_int_done, 1);
+-	sdio_int.pub_int_wakelock = wakeup_source_register(NULL, "pub_int_wakelock");
+-	init_completion(&(sdio_int.pub_int_completion));
+-	init_waitqueue_head(&(sdio_int.pub_int_done));
+-
+-	sdio_pub_int_register(irq);
+-
+-	sdio_isr_handle_init();
++	pub_int_stopping = false;
++	init_completion(&sdio_int.pub_int_completion);
++	init_waitqueue_head(&sdio_int.pub_int_done);
++
++	ret = sdio_pub_int_register(irq);
++	if (ret)
++		goto unregister_wakelock;
++
++	ret = sdio_isr_handle_init();
++	if (ret)
++		goto release_irq;
+ 
+ 	WCN_INFO("%s ok!\n", __func__);
+ 
+ 	return 0;
++
++release_irq:
++	free_irq(sdio_int.pub_int_num, NULL);
++unregister_wakelock:
++	wakeup_source_unregister(sdio_int.pub_int_wakelock);
++	return ret;
+ }
+ EXPORT_SYMBOL(sdio_pub_int_init);
+ 
+ int sdio_pub_int_deinit(void)
+ {
+ 	atomic_set(&flag_pub_int_done, 1);
+-	if (pub_int_handle_task) {
+-		disable_irq(sdio_int.pub_int_num);
+-		complete(&(sdio_int.pub_int_completion));
+-		kthread_stop(pub_int_handle_task);
+-		pub_int_handle_task = NULL;
+-	}
+-
++	disable_irq(sdio_int.pub_int_num);
++	WRITE_ONCE(pub_int_stopping, true);
++	complete(&sdio_int.pub_int_completion);
++	kthread_stop(pub_int_handle_task);
++	put_task_struct(pub_int_handle_task);
++	pub_int_handle_task = NULL;
+ 	sdio_power_notify = false;
+-	disable_irq(sdio_int.pub_int_num);
+ 	free_irq(sdio_int.pub_int_num, NULL);
+ 	wakeup_source_unregister(sdio_int.pub_int_wakelock);
+-	kfree(sdio_int.pub_int_wakelock);
+ 
+ 	WCN_INFO("%s ok!\n", __func__);
+ 
