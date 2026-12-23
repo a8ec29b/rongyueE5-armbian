@@ -1,0 +1,223 @@
+Subject: [PATCH] wcn: quiesce SDIO and GNSS state on module removal
+
+An early unbind can occur before the SDIO driver was registered. Track
+registration and join its I/O threads before releasing shared buffers.
+Deregister the GNSS misc device when removing the Marlin instance.
+
+diff --git a/drivers/unisoc_platform/sprdwcn/platform/wcn_boot.c b/drivers/unisoc_platform/sprdwcn/platform/wcn_boot.c
+--- a/drivers/unisoc_platform/sprdwcn/platform/wcn_boot.c
++++ b/drivers/unisoc_platform/sprdwcn/platform/wcn_boot.c
+@@ -3180,11 +3180,12 @@
+ {
+ 	struct wcn_match_data *g_match_config = get_wcn_match_config();
+ 
++	cancel_delayed_work_sync(&marlin_dev->power_wq);
+ 	cancel_work_sync(&marlin_dev->download_wq);
+ 	cancel_work_sync(&marlin_dev->gnss_dl_wq);
+-	cancel_delayed_work_sync(&marlin_dev->power_wq);
+ 	loopcheck_deinit();
+ 	wcn_op_exit();
++	wcn_gnss_dump_exit();
+ 	log_dev_exit();
+ 	proc_fs_exit();
+ 	if (g_match_config && !g_match_config->unisoc_wcn_pcie) {
+diff --git a/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_main.c b/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_main.c
+--- a/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_main.c
++++ b/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_main.c
+@@ -19,6 +19,8 @@
+ #include <linux/soc/sprd/unisoc_gpio_compat.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/soc/sprd/unisoc_compat.h>
++
++#include <linux/sched/task.h>
+ 
+ #include "sdiohal.h"
+ 
+@@ -853,11 +855,16 @@
+ 	ret = gpio_direction_input(irq_gpio_num);
+ 	if (ret < 0) {
+ 		pr_err("gpio:%d input set fail!!!", irq_gpio_num);
++		gpio_free(irq_gpio_num);
+ 		return ret;
+ 	}
+ 
+-	p_data->irq_num = gpio_to_irq(irq_gpio_num);
+-
++	ret = gpio_to_irq(irq_gpio_num);
++	if (ret < 0) {
++		gpio_free(irq_gpio_num);
++		return ret;
++	}
++	p_data->irq_num = ret;
+ 	return 0;
+ }
+ 
+@@ -1218,25 +1225,25 @@
+ }
+ EXPORT_SYMBOL_GPL(wcn_thread_setattr);
+ 
+-static void sdiohal_launch_thread(void)
+-{
+-	struct sdiohal_data_t *p_data = sdiohal_get_data();
+-
+-	p_data->tx_thread = kthread_create(sdiohal_tx_thread,
+-				   NULL, "sdiohal_tx_thread");
+-	if (p_data->tx_thread)
+-		wake_up_process(p_data->tx_thread);
+-	else {
+-		pr_err("create sdiohal_tx_thread fail\n");
+-		return;
+-	}
+-
+-	p_data->rx_thread = kthread_create(sdiohal_rx_thread,
+-				   NULL, "sdiohal_rx_thread");
+-	if (p_data->rx_thread)
+-		wake_up_process(p_data->rx_thread);
+-	else
+-		pr_err("creat sdiohal_rx_thread fail\n");
++static int sdiohal_launch_thread(void)
++{
++	struct sdiohal_data_t *p_data = sdiohal_get_data();
++
++	p_data->tx_thread = kthread_create(sdiohal_tx_thread, NULL, "sdiohal_tx_thread");
++	if (IS_ERR(p_data->tx_thread))
++		return PTR_ERR(p_data->tx_thread);
++
++	p_data->rx_thread = kthread_create(sdiohal_rx_thread, NULL, "sdiohal_rx_thread");
++	if (IS_ERR(p_data->rx_thread)) {
++		kthread_stop(p_data->tx_thread);
++		return PTR_ERR(p_data->rx_thread);
++	}
++
++	get_task_struct(p_data->tx_thread);
++	get_task_struct(p_data->rx_thread);
++	wake_up_process(p_data->tx_thread);
++	wake_up_process(p_data->rx_thread);
++	return 0;
+ }
+ 
+ static const struct dev_pm_ops sdiohal_pm_ops = {
+@@ -1258,6 +1265,16 @@
+ 	},
+ };
+ 
++static bool sdiohal_driver_registered;
++
++static void sdiohal_unregister_driver(void)
++{
++	if (sdiohal_driver_registered) {
++		sdio_unregister_driver(&sdiohal_driver);
++		sdiohal_driver_registered = false;
++	}
++}
++
+ #define WCN_SDIO_CARD_REMOVED	BIT(4)
+ void sdiohal_remove_card(void *wcn_dev)
+ {
+@@ -1285,13 +1302,14 @@
+ 	else
+ 		pr_info("remove card end\n");
+ 
+-	sdio_unregister_driver(&sdiohal_driver);
++	sdiohal_unregister_driver();
+ 	sdiohal_unlock_scan_ws();
+ }
+ 
+ int sdiohal_scan_card(void *wcn_dev)
+ {
+ 	struct sdiohal_data_t *p_data = sdiohal_get_data();
++	int ret;
+ 
+ 	pr_info("%s\n", __func__);
+ 
+@@ -1309,14 +1327,20 @@
+ 	sdiohal_lock_scan_ws();
+ 	sdiohal_resume_check();
+ 	init_completion(&p_data->scan_done);
+-	sdio_register_driver(&sdiohal_driver);
++	ret = sdio_register_driver(&sdiohal_driver);
++	if (ret) {
++		sdiohal_unlock_scan_ws();
++		return ret;
++	}
++	sdiohal_driver_registered = true;
+ 	mmc_detect_change(p_data->sdio_dev_host, 0);
+ 	if (wait_for_completion_timeout
+ 		(&p_data->scan_done,
+ 		 msecs_to_jiffies(2500)) == 0) {
+ 		sdiohal_unlock_scan_ws();
+ 		pr_err("wait scan card time out\n");
+-		return -1;
++		sdiohal_unregister_driver();
++		return -ETIMEDOUT;
+ 	}
+ 
+ 	sdiohal_unlock_scan_ws();
+@@ -1354,7 +1378,13 @@
+ 		return -1;
+ 	}
+ 
+-	sdiohal_launch_thread();
++	ret = sdiohal_launch_thread();
++	if (ret) {
++		sdiohal_misc_deinit();
++		kfree(p_data);
++		sdiohal_data = NULL;
++		return ret;
++	}
+ 	sdiohal_host_irq_init(p_data->gpio_num);
+ 	p_data->flag_init = true;
+ 	/* card not ready */
+@@ -1372,7 +1402,18 @@
+ 
+ void sdiohal_exit(void)
+ {
+-	sdio_unregister_driver(&sdiohal_driver);
++	struct sdiohal_data_t *p_data = sdiohal_get_data();
++
++	WRITE_ONCE(p_data->exit_flag, true);
++	sdiohal_tx_up();
++	sdiohal_rx_up();
++	kthread_stop(p_data->tx_thread);
++	kthread_stop(p_data->rx_thread);
++	put_task_struct(p_data->tx_thread);
++	put_task_struct(p_data->rx_thread);
++	sdiohal_unregister_driver();
++	if (p_data->irq_num > 0)
++		gpio_free(p_data->gpio_num);
+ #if 0
+ #ifdef CONFIG_DEBUG_FS
+ 	sdiohal_debug_deinit();
+diff --git a/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_rx.c b/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_rx.c
+--- a/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_rx.c
++++ b/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_rx.c
+@@ -189,7 +189,7 @@
+ {
+ 	struct sdiohal_data_t *p_data = sdiohal_get_data();
+ 
+-	while (1) {
++	while (!READ_ONCE(p_data->exit_flag)) {
+ 		msleep(300);
+ 		if (WCN_CARD_EXIST(&p_data->xmit_cnt))
+ 			break;
+@@ -222,7 +222,7 @@
+ 			sdiohal_rx_wait();
+ 		else
+ 			sdiohal_rx_down();
+-		if (p_data->exit_flag)
++		if (READ_ONCE(p_data->exit_flag))
+ 			break;
+ 
+ 		ktime_get_real_ts64(&p_data->tm_end_irq);
+diff --git a/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_tx.c b/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_tx.c
+--- a/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_tx.c
++++ b/drivers/unisoc_platform/sprdwcn/sdio/sdiohal_tx.c
+@@ -70,7 +70,7 @@
+ 	while (1) {
+ 		/* Wait the semaphore */
+ 		sdiohal_tx_down();
+-		if (p_data->exit_flag)
++		if (READ_ONCE(p_data->exit_flag))
+ 			break;
+ 
+ 		tm_enter_tx_thread = local_clock();
