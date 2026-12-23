@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore the Rongyue E5 cellular selection
+Requires=e5-baseband.service
+Wants=ModemManager.service systemd-resolved.service
+After=e5-baseband.service ModemManager.service systemd-resolved.service
+ConditionPathExists=/var/lib/e5-infoscreen/cellular.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/e5-baseband/cellular
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

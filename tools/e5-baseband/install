@@ -1,0 +1,43 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+if [[ $# != 5 || $3 != [ab] || $4 != [01] ]]; then
+    echo 'Usage: install ANDROID_ROOT ANDROID_PROPERTIES MODEM_SLOT DATA_CARD LOADER_HELPER' >&2
+    exit 2
+fi
+
+source_dir=$(dirname "$(realpath "$0")")
+android=$(realpath "$1")
+properties=$(realpath "$2")
+state=/var/lib/e5-baseband
+test -x "$android/vendor/bin/modem_control"
+test -x "$android/vendor/bin/cp_diskserver"
+test -x "$android/vendor/bin/refnotify"
+test -s "$properties/property_info"
+
+install -d -m 0700 "$state"
+if [[ ! -e $state/android && ! -e $state/properties ]]; then
+    stage=$(mktemp -d "$state/stage.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    install -d "$stage/android"/{data/vendor,dev,proc,sys,tmp,mnt} "$stage/properties"
+    cp -a "$android"/{apex,linkerconfig,system,vendor} "$stage/android/"
+    cp -a "$properties/." "$stage/properties/"
+    chown -Rh root:root "$stage"
+    mv "$stage/android" "$stage/properties" "$state/"
+fi
+test -x "$state/android/vendor/bin/modem_control"
+test -s "$state/properties/property_info"
+
+install -d /usr/lib/e5-baseband /etc/systemd/system/ModemManager.service.d
+install -m 0755 "$5" /usr/lib/e5-baseband/modem-loader-patch
+install -m 0755 "$source_dir"/{start,log-socket,sipa-port-allowed,coldboot,cellular} /usr/lib/e5-baseband/
+install -m 0644 "$source_dir"/{e5-baseband.service,e5-cellular.service,e5-cellular.path,e5-cellular.timer} /etc/systemd/system/
+install -m 0644 "$source_dir/50-e5.conf" /etc/systemd/system/ModemManager.service.d/
+install -m 0644 "$source_dir/78-e5-mm-sipc.rules" /etc/udev/rules.d/
+groupadd -f -r e5-modem
+install -m 0644 "$source_dir/49-e5-modem.rules" /etc/polkit-1/rules.d/
+printf 'MODEM_SLOT=%s\nDATA_CARD=%s\n' "$3" "$4" >/etc/e5-baseband.conf
+systemctl daemon-reload
+systemctl enable e5-cellular.service
+systemctl enable --now e5-cellular.path e5-cellular.timer
+udevadm control --reload

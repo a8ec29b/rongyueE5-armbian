@@ -1,0 +1,6 @@
+ACTION!="add|change|move|bind", GOTO="e5_mm_sipc_end"
+ENV{ID_MM_UNISOC_SIPC}!="1", GOTO="e5_mm_sipc_end"
+SUBSYSTEM=="wwan", ENV{ID_MM_DEVICE_PROCESS}="1"
+SUBSYSTEM=="net", ENV{ID_MM_DEVICE_PROCESS}="0"
+SUBSYSTEM=="net", PROGRAM=="/usr/lib/e5-baseband/sipa-port-allowed %k", ENV{ID_MM_DEVICE_PROCESS}="1"
+LABEL="e5_mm_sipc_end"

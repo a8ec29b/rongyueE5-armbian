@@ -173,11 +173,17 @@ if boot["PAGE"] + len(boot["aligned"](image)) + len(boot["aligned"](initrd)) >= 
     raise SystemExit("kernel and initramfs cannot fit on the boot partition")
 PY
     tar -C "$scratch" -cJf "$output/rongyue-e5-boot.tar.xz" Image initrd.lz4 e5-boot INSTALL.md
+    (
+        cd "$output"
+        sha256sum Armbian-rongyue-e5.img.xz rongyue-e5-boot.tar.xz > "$scratch/SHA256SUMS"
+        tar -cf "rongyue-e5-install-$revision.tar" Armbian-rongyue-e5.img.xz \
+            rongyue-e5-boot.tar.xz build-inputs.txt -C "$scratch" SHA256SUMS INSTALL.md
+    )
 fi
 (
     cd "$output"
     sha256sum ./*.tar.* ./*.txt > SHA256SUMS
     if [[ $target == image ]]; then
-        sha256sum ./*.img.xz >> SHA256SUMS
+        sha256sum ./*.img.xz ./*.tar >> SHA256SUMS
     fi
 )

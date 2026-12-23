@@ -33,9 +33,9 @@ case "$target" in
         fi
         ;;
     image)
-        gh release create "image-$revision" ./*.img.xz ./*.tar.* build-inputs.txt SHA256SUMS \
+        gh release create "image-$revision" ./*.img.xz ./*.tar ./*.tar.* build-inputs.txt SHA256SUMS \
             --target "$GITHUB_SHA" --title "Rongyue E5 Armbian $revision" --latest \
-            --notes 'Debian Trixie arm64 microSD image and LK boot payload. Experimental. Boot and peripherals await verification on Rongyue E5 hardware.'
+            --notes "The full installation archive is rongyue-e5-install-$revision.tar. It contains the Debian Trixie arm64 image, LK boot payload, installation guide, and checksums for TF and eMMC installation. Individual files and corresponding build sources are also available."
         ;;
     *) exit 2 ;;
 esac

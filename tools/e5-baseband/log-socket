@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+import os
+from pathlib import Path
+import socket
+import sys
+
+path, readiness = sys.argv[1:]
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sink:
+    sink.bind(path)
+    os.chmod(path, 0o222)
+    while True:
+        packet = sink.recv(4096)
+        if b'read Modem Alive from modem' in packet:
+            Path(readiness).touch()
