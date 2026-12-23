@@ -1,0 +1,51 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+case "$(tty)" in
+    /dev/tty[0-9]*) ;;
+    *) printf 'Run this on an E5 virtual console.\n' >&2; exit 1 ;;
+esac
+
+export TERM=linux
+battery=/sys/class/power_supply/battery
+
+draw() {
+    local capacity=-- state=-- raw temperature=-- key value total available disk
+    if read -r raw < "$battery/capacity"; then capacity=$raw%; fi
+    read -r state < "$battery/status" || state=--
+    if read -r raw < "$battery/temp"; then
+        printf -v temperature '%d.%d C' "$((raw / 10))" "$((raw % 10))"
+    fi
+    while read -r key value _; do
+        case "$key" in
+            MemTotal:) total=$value ;;
+            MemAvailable:) available=$value; break ;;
+        esac
+    done < /proc/meminfo
+    disk=$(df -h --output=used,size / | tail -n 1)
+    printf '\e[H\e[J E5                    %(%H:%M)T\n\n' -1
+    printf ' Battery   %s  %s\n Temp      %s\n RAM       %d / %d MiB\n Disk      %s\n\n q: quit\n' \
+        "$capacity" "$state" "$temperature" "$(((total - available) / 1024))" \
+        "$((total / 1024))" "$disk"
+}
+
+trap 'setterm --blank poke; printf "\e[?25h\e[H\e[J"' EXIT
+trap 'exit 0' INT TERM HUP
+printf '\e[?25l'
+
+idle_until=$((SECONDS + 60))
+while :; do
+    draw
+    wait_time=$((idle_until - SECONDS))
+    if ((wait_time > 15)); then wait_time=15; fi
+    if ((wait_time > 0)) && IFS= read -rsn1 -t "$wait_time" key; then
+        [[ $key == q ]] && break
+        idle_until=$((SECONDS + 60))
+    elif ((SECONDS >= idle_until)); then
+        setterm --blank force || exit 1
+        IFS= read -rsn1 key || break
+        setterm --blank poke
+        [[ $key == q ]] && break
+        idle_until=$((SECONDS + 60))
+    fi
+done
