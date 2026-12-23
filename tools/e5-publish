@@ -33,9 +33,14 @@ case "$target" in
         fi
         ;;
     image)
+        install_notes="The full installation archive is rongyue-e5-install-$revision.tar. It contains the Debian Trixie arm64 image, LK boot payload, installation guide, and checksums for TF and eMMC installation. Individual files and corresponding build sources are also available."
+        notes=(--notes "$install_notes")
+        if [[ -n ${4:-} ]]; then
+            summary=$(cat "$4")
+            notes=(--notes "$summary"$'\n\n'"$install_notes")
+        fi
         gh release create "image-$revision" ./*.img.xz ./*.tar ./*.tar.* build-inputs.txt SHA256SUMS \
-            --target "$GITHUB_SHA" --title "Rongyue E5 Armbian $revision" --latest \
-            --notes "The full installation archive is rongyue-e5-install-$revision.tar. It contains the Debian Trixie arm64 image, LK boot payload, installation guide, and checksums for TF and eMMC installation. Individual files and corresponding build sources are also available."
+            --target "$GITHUB_SHA" --title "Rongyue E5 Armbian $revision" --latest "${notes[@]}"
         ;;
     *) exit 2 ;;
 esac

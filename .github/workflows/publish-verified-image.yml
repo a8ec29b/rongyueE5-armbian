@@ -1,0 +1,67 @@
+name: Publish verified Rongyue E5 image
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful image build run that passed device verification
+        required: true
+        type: string
+      previous_tag:
+        description: Previous formal image release tag used for the change summary
+        required: true
+        type: string
+      summary:
+        description: Release changes and device verification in Markdown
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: e5-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify image build and release baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
+        run: |
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg commit "$GITHUB_SHA" '
+              .path == ".github/workflows/build.yml" and .conclusion == "success" and
+              .head_sha == $commit
+            ' >/dev/null
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" == "$PREVIOUS_TAG" ]]
+      - uses: actions/download-artifact@v8
+        with:
+          name: e5-image
+          path: out/verified-image
+          run-id: ${{ inputs.build_run }}
+          github-token: ${{ github.token }}
+      - name: Publish the verified artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
+          SUMMARY: ${{ inputs.summary }}
+        run: |
+          grep -Fx "Project commit: $GITHUB_SHA" out/verified-image/build-inputs.txt
+          revision=$(sed -n 's/^Package revision: //p' out/verified-image/build-inputs.txt)
+          [[ "$revision" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+\.[0-9]+$ ]]
+          printf '%s\n\n%s\n' "$SUMMARY" \
+            "[完整提交对比](https://github.com/$GITHUB_REPOSITORY/compare/$PREVIOUS_TAG...$GITHUB_SHA)" \
+            > "$RUNNER_TEMP/e5-release-summary.md"
+          tools/e5-publish image "$revision" out/verified-image "$RUNNER_TEMP/e5-release-summary.md"
