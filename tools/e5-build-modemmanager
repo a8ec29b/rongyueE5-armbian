@@ -1,0 +1,37 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends build-essential ca-certificates devscripts fakeroot git >/dev/null
+apt-get build-dep -y -qq modemmanager >/dev/null
+
+readarray -t board_source < <(python3 -c 'import json; b=json.load(open("/work/config/sources.json"))["board"]; print(b["repository"], b["commit"], sep="\n")')
+git init -q /tmp/e5-board
+git -C /tmp/e5-board fetch -q --depth=1 "${board_source[0]}" "${board_source[1]}"
+mkdir -p /tmp/e5-patches /build
+git -C /tmp/e5-board archive FETCH_HEAD rootfs/deb-patches | tar -x -C /tmp/e5-patches
+cd /build
+apt-get source -qq modemmanager
+cd modemmanager-*/
+for patch_file in /tmp/e5-patches/rootfs/deb-patches/modemmanager-*.patch /work/userpatches/deb-patches/modemmanager-*.patch; do
+    fuzz=0
+    # Upstream patch 12's context differs in the Debian Trixie source.
+    if [[ $(basename "$patch_file") == modemmanager-12-* ]]; then fuzz=2; fi
+    patch --batch --forward --fuzz="$fuzz" -p1 < "$patch_file"
+done
+
+# Debian checks the shared library's ABI list with dpkg-gensymbols.
+base_version=$(dpkg-parsechangelog -S Version)
+build_version="$base_version+e5.27${E5_MM_BUILD_SUFFIX:-}"
+for symbol in mm_call_get_sim_slot mm_call_properties_get_sim_slot mm_call_properties_set_sim_slot \
+              mm_gdbus_call_get_sim_slot mm_gdbus_call_set_sim_slot; do
+    printf ' %s@Base %s\n' "$symbol" "$build_version" >> debian/libmm-glib0.symbols
+done
+# The vendor dual-SIM patch changes the layout of the older unit-test fixtures.
+sed -i '/-Ddbus_policy_dir=/i\        -Dtests=false \\' debian/rules
+DEBEMAIL=e5-linux@localhost DEBFULLNAME='E5 Armbian' \
+    dch --newversion "$build_version" --distribution trixie 'Enable E5 Unisoc data-SIM network modes.'
+DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)" dpkg-buildpackage -b -uc -us
+cp /build/modemmanager_*_arm64.deb /build/libmm-glib0_*_arm64.deb /out/

@@ -1,0 +1,224 @@
+Subject: [PATCH] unisoc: expose data SIM network modes
+
+Read the Unisoc work mode through ModemManager and preserve the other
+SIM and primary selection when applying a new mode.
+
+--- a/src/plugins/unisoc/mm-broadband-modem-unisoc.c
++++ b/src/plugins/unisoc/mm-broadband-modem-unisoc.c
+@@ -2566,6 +2566,203 @@
+     g_object_set (self, MM_IFACE_MODEM_VOICE_PERIODIC_CALL_LIST_CHECK_DISABLED, TRUE, NULL);
+ }
+ 
++/* Unisoc work modes.  Keep both card settings and the primary-card field
++ * when applying a mode to the SIM that owns this modem's SIPC port. */
++static const struct {
++    guint       work_mode;
++    MMModemMode allowed;
++} unisoc_work_modes[] = {
++    { 134, MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G | MM_MODEM_MODE_5G },
++    { 152, MM_MODEM_MODE_3G | MM_MODEM_MODE_4G | MM_MODEM_MODE_5G },
++    { 131, MM_MODEM_MODE_4G | MM_MODEM_MODE_5G },
++    {   3, MM_MODEM_MODE_4G },
++};
++
++static gboolean
++parse_work_modes (const gchar *response,
++                  guint        modes[2],
++                  guint       *primary)
++{
++    const gchar *p = response ? strstr (response, "+SPTESTMODE:") : NULL;
++
++    if (!p)
++        return FALSE;
++    p += strlen ("+SPTESTMODE:");
++    return (power_parse_uint (&p, &modes[0]) && *p++ == ',' &&
++            power_parse_uint (&p, &modes[1]) && *p++ == ',' &&
++            power_parse_uint (&p, primary) && *primary < 2 &&
++            (!*p || *p == ','));
++}
++
++static void
++modem_load_supported_modes (MMIfaceModem        *self,
++                            GAsyncReadyCallback  callback,
++                            gpointer             user_data)
++{
++    g_autoptr(GTask) task = g_task_new (self, NULL, callback, user_data);
++    GArray *modes;
++    guint i;
++
++    modes = g_array_sized_new (FALSE, FALSE, sizeof (MMModemModeCombination),
++                               G_N_ELEMENTS (unisoc_work_modes));
++    for (i = 0; i < G_N_ELEMENTS (unisoc_work_modes); i++) {
++        MMModemModeCombination combination = { unisoc_work_modes[i].allowed, MM_MODEM_MODE_NONE };
++
++        g_array_append_val (modes, combination);
++    }
++    g_task_return_pointer (task, modes, (GDestroyNotify) g_array_unref);
++}
++
++static GArray *
++modem_load_supported_modes_finish (MMIfaceModem  *self,
++                                   GAsyncResult  *res,
++                                   GError       **error)
++{
++    return g_task_propagate_pointer (G_TASK (res), error);
++}
++
++static void
++modem_load_current_modes (MMIfaceModem        *self,
++                          GAsyncReadyCallback  callback,
++                          gpointer             user_data)
++{
++    mm_base_modem_at_command (MM_BASE_MODEM (self), "+SPTESTMODE?", 5, FALSE,
++                              callback, user_data);
++}
++
++static gboolean
++modem_load_current_modes_finish (MMIfaceModem  *self,
++                                 GAsyncResult  *res,
++                                 MMModemMode   *allowed,
++                                 MMModemMode   *preferred,
++                                 GError       **error)
++{
++    const gchar *response;
++    guint modes[2], primary, i, slot = port_card ();
++
++    response = mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error);
++    if (!response)
++        return FALSE;
++    if (!parse_work_modes (response, modes, &primary)) {
++        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                             "Invalid +SPTESTMODE readback");
++        return FALSE;
++    }
++    for (i = 0; i < G_N_ELEMENTS (unisoc_work_modes); i++) {
++        if (unisoc_work_modes[i].work_mode == modes[slot]) {
++            *allowed = unisoc_work_modes[i].allowed;
++            *preferred = MM_MODEM_MODE_NONE;
++            return TRUE;
++        }
++    }
++    g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
++                 "Unmapped Unisoc work mode %u", modes[slot]);
++    return FALSE;
++}
++
++typedef struct {
++    guint slot;
++    guint work_mode;
++    guint modes[2];
++    guint primary;
++} UnisocSetModeContext;
++
++static void
++set_work_mode_verified (MMBaseModem  *self,
++                        GAsyncResult *res,
++                        GTask        *task)
++{
++    UnisocSetModeContext *ctx = g_task_get_task_data (task);
++    GError *error = NULL;
++    const gchar *response;
++    guint modes[2], primary;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (error)
++        g_task_return_error (task, error);
++    else if (!parse_work_modes (response, modes, &primary) ||
++             modes[0] != ctx->modes[0] || modes[1] != ctx->modes[1] || primary != ctx->primary)
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "Unisoc work modes did not match after setting the active SIM");
++    else
++        g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++set_work_mode_ready (MMBaseModem  *self,
++                     GAsyncResult *res,
++                     GTask        *task)
++{
++    GError *error = NULL;
++
++    if (!mm_base_modem_at_command_finish (self, res, &error)) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    mm_base_modem_at_command (self, "+SPTESTMODE?", 5, FALSE,
++                              (GAsyncReadyCallback) set_work_mode_verified, task);
++}
++
++static void
++read_work_modes_ready (MMBaseModem  *self,
++                       GAsyncResult *res,
++                       GTask        *task)
++{
++    UnisocSetModeContext *ctx = g_task_get_task_data (task);
++    GError *error = NULL;
++    const gchar *response;
++    g_autofree gchar *command = NULL;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (error) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    if (!parse_work_modes (response, ctx->modes, &ctx->primary)) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "Invalid +SPTESTMODE readback");
++        g_object_unref (task);
++        return;
++    }
++    ctx->modes[ctx->slot] = ctx->work_mode;
++    command = g_strdup_printf ("+SPACTCARD=%u;+SPTESTMODE=%u,%u,%u",
++                               ctx->slot, ctx->modes[0], ctx->modes[1], ctx->primary);
++    mm_base_modem_at_command (self, command, 20, FALSE,
++                              (GAsyncReadyCallback) set_work_mode_ready, task);
++}
++
++static void
++modem_set_current_modes (MMIfaceModem        *self,
++                         MMModemMode          allowed,
++                         MMModemMode          preferred,
++                         GAsyncReadyCallback  callback,
++                         gpointer             user_data)
++{
++    GTask *task = g_task_new (self, NULL, callback, user_data);
++    UnisocSetModeContext *ctx;
++    guint i;
++
++    if (allowed == MM_MODEM_MODE_ANY)
++        allowed = unisoc_work_modes[0].allowed;
++    for (i = 0; i < G_N_ELEMENTS (unisoc_work_modes); i++) {
++        if (preferred == MM_MODEM_MODE_NONE && allowed == unisoc_work_modes[i].allowed) {
++            ctx = g_new0 (UnisocSetModeContext, 1);
++            ctx->work_mode = unisoc_work_modes[i].work_mode;
++            ctx->slot = port_card ();
++            g_task_set_task_data (task, ctx, g_free);
++            mm_base_modem_at_command (MM_BASE_MODEM (self), "+SPTESTMODE?", 5, FALSE,
++                                      (GAsyncReadyCallback) read_work_modes_ready, task);
++            return;
++        }
++    }
++    g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
++                             "Unsupported Unisoc mode combination");
++    g_object_unref (task);
++}
++
+ static void
+ iface_modem_init (MMIfaceModemInterface *iface)
+ {
+@@ -2574,6 +2771,12 @@
+     iface->command_finish = e5_command_finish;
+     iface->create_bearer = modem_create_bearer;
+     iface->create_bearer_finish = modem_create_bearer_finish;
++    iface->load_supported_modes = modem_load_supported_modes;
++    iface->load_supported_modes_finish = modem_load_supported_modes_finish;
++    iface->load_current_modes = modem_load_current_modes;
++    iface->load_current_modes_finish = modem_load_current_modes_finish;
++    iface->set_current_modes = modem_set_current_modes;
++    iface->set_current_modes_finish = modem_power_finish;
+     iface->load_current_capabilities = modem_load_current_capabilities;
+     iface->load_current_capabilities_finish = modem_load_current_capabilities_finish;
+     iface->load_supported_ip_families = modem_load_supported_ip_families;
