@@ -76,18 +76,22 @@ def resolve_apn(info):
 
 def start_registration(path, info):
     current, _ = registration(info)
-    if info['generic']['state'] == 'enabled' and current in ('idle', 'unknown'):
+    if current == 'emergency-only' or (info['generic']['state'] == 'enabled' and current in ('idle', 'unknown')):
         # mmcli uses an empty operator ID for this automatic selection request.
-        run('mmcli', '-m', path, '--3gpp-register-home', '--timeout=45', timeout=50)
+        run('mmcli', '-m', path, '--3gpp-register-home', timeout=125)
 
 
 def wait_for_registration(path, info):
     # The modem can briefly report home before LTE/NR registration settles.
     previous = None
+    refreshed = False
     for _ in range(8):
         current = registration(info)
         if current == previous and current[0] in REGISTERED:
             return current
+        if current == previous and current[0] == 'emergency-only' and not refreshed:
+            start_registration(path, info)
+            refreshed = True
         previous = current
         time.sleep(5)
         info = modem_status(path)
@@ -172,7 +176,8 @@ def apply(state):
         if active and LINK.exists() and LINK.read_text() == link_config(*active):
             return
     disconnect(path, info)
-    start_registration(path, info)
+    if current != 'emergency-only':
+        start_registration(path, info)
     network = wait_for_registration(path, modem_status(path))
     if network is None or preferences() != state:
         return
