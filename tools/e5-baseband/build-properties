@@ -1,0 +1,31 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+if [[ $# -lt 3 ]]; then
+    echo 'Usage: build-properties AOSP_TREE STOCK_LIBC ARM64_OUTPUT_DIRECTORY [CXX_FLAGS...]' >&2
+    exit 2
+fi
+source_dir=$(dirname "$(realpath "$0")")
+aosp=$(realpath "$1")
+libc=$(realpath "$2")
+out=$(realpath -m "$3")
+shift 3
+install -d "$out"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+parser=$aosp/system/core/property_service/libpropertyinfoparser
+serializer=$aosp/system/core/property_service/libpropertyinfoserializer
+base=$aosp/system/libbase
+# AOSP expects the POSIX strerror_r return type. C++ on glibc exposes GNU strerror_r.
+sed '/^#include <string.h>/a extern "C" int __xpg_strerror_r(int, char*, size_t);' \
+    "$base/strings.cpp" | sed 's/ = strerror_r(/ = __xpg_strerror_r(/' >"$scratch/strings.cpp"
+clang++ --target=aarch64-linux-gnu -fuse-ld=lld -std=c++17 -O2 -include algorithm -include cstdint -include cstring "$@" \
+    -I "$serializer/include" -I "$parser/include" -I "$base/include" \
+    "$source_dir/make-property-info.cpp" \
+    "$serializer"/{property_info_file,property_info_serializer,trie_builder,trie_serializer}.cpp \
+    "$parser/property_info_parser.cpp" "$scratch/strings.cpp" "$base/stringprintf.cpp" \
+    -o "$out/make-property-info"
+clang --target=aarch64-linux-android33 -fuse-ld=lld -O2 -nostdlib -fPIE -pie \
+    -Wl,--dynamic-linker=/apex/com.android.runtime/bin/linker64 -Wl,-e,_start \
+    "$source_dir/load-properties.c" "$libc" -o "$out/load-properties"

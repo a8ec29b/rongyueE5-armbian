@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT
+polkit.addRule(function (action, subject) {
+    if (action.id === "org.freedesktop.ModemManager1.Device.Control" &&
+        subject.local && subject.active && subject.isInGroup("e5-modem")) {
+        return polkit.Result.YES;
+    }
+});

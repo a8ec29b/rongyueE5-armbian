@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch Rongyue E5 cellular settings
+
+[Path]
+PathChanged=/var/lib/e5-infoscreen/cellular.json
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+Subject: [PATCH] unisoc: restore the AT slot after logical channel commands
+
+Apply the existing slot restore to eUICC open, transmit and close
+commands. SPACTCARD leaves the selected slot active on the shared
+AT port, including after a failed APDU command.
+
+--- a/src/plugins/unisoc/mm-broadband-modem-unisoc.c
++++ b/src/plugins/unisoc/mm-broadband-modem-unisoc.c
+@@ -2387,7 +2387,8 @@
+ {
+     static const gchar *safe[] = {
+         "+CMGL", "+CMGR", "+CMGD", "+CMGF", "+CPMS",
+-        "+CNMI", "+CSCA", "+CSCS", "+CSMS"
++        "+CNMI", "+CSCA", "+CSCS", "+CSMS",
++        "+CCHO", "+CGLA", "+CCHC"
+     };
+     const gchar *tail, *name;
+     const gchar *prefix = "+SPACTCARD=";
