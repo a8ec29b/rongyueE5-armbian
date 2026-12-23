@@ -1,0 +1,33 @@
+name: Build E5 ModemManager
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/modemmanager.yml
+      - tools/e5-build-modemmanager
+      - userpatches/deb-patches/modemmanager-*.patch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the Trixie arm64 packages
+        env:
+          E5_MM_BUILD_SUFFIX: +ci.${{ github.run_number }}.${{ github.run_attempt }}
+        run: |
+          mkdir -p out/modemmanager
+          docker run --rm -v "$PWD:/work:ro" -v "$PWD/out/modemmanager:/out" \
+            -e E5_MM_BUILD_SUFFIX debian:trixie /work/tools/e5-build-modemmanager
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e5-modemmanager-arm64
+          path: out/modemmanager/*.deb
+          if-no-files-found: error
