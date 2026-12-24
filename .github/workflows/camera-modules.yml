@@ -10,16 +10,23 @@ permissions:
 
 jobs:
   camera:
+    defaults:
+      run:
+        shell: bash
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 25
+    container: ubuntu:26.04
     steps:
+      - name: Install the compiler and build tools
+        run: |
+          apt-get update
+          apt-get install -y clang lld llvm make bc bison flex libelf-dev libssl-dev \
+            ca-certificates curl git patch xz-utils
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Prepare the E5 kernel sources
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld llvm bc bison flex libelf-dev libssl-dev
           curl --fail --silent --show-error --retry 3 \
             https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz | tar -xJ
           for patch in userpatches/kernel/rongyue-e5/*.patch*; do
@@ -38,7 +45,8 @@ jobs:
           KBUILD_MODPOST_WARN: 1
         run: |
           scripts/config --disable LOCALVERSION_AUTO
-          make -j"$(nproc)" olddefconfig modules_prepare
+          make olddefconfig
+          make -j"$(nproc)" modules_prepare
           grep -x CONFIG_VIDEO_RONGYUE_E5_CAMERA_PROBE=m .config
           grep -x CONFIG_VIDEO_RONGYUE_E5_SC201CS=m .config
           grep -x CONFIG_VIDEO_UMS9621_DCAM=m .config
