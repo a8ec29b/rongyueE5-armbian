@@ -31,10 +31,10 @@ index 4f69e79..b67bc08 100644
  obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
 diff --git a/drivers/media/i2c/rongyue-e5-slot-sensors.c b/drivers/media/i2c/rongyue-e5-slot-sensors.c
 new file mode 100644
-index 0000000..711ee34
+index 0000000..a93eddc
 --- /dev/null
 +++ b/drivers/media/i2c/rongyue-e5-slot-sensors.c
-@@ -0,0 +1,708 @@
+@@ -0,0 +1,714 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Cista C2599 and SuperPix SP5508 sensors on the Rongyue E5.
@@ -62,6 +62,10 @@ index 0000000..711ee34
 +static unsigned int sensor_xclk = E5_SENSOR_XCLK;
 +module_param(sensor_xclk, uint, 0444);
 +MODULE_PARM_DESC(sensor_xclk, "Sensor master clock in Hz");
++
++static bool refresh_sensor_clock;
++module_param(refresh_sensor_clock, bool, 0444);
++MODULE_PARM_DESC(refresh_sensor_clock, "Rewrite the MCLK divider on each sensor power-up");
 +
 +static bool rear_factory_mode;
 +module_param(rear_factory_mode, bool, 0444);
@@ -352,6 +356,8 @@ index 0000000..711ee34
 +	}
 +
 +	ret = clk_set_parent(sensor->mclk, sensor->parent);
++	if (!ret && refresh_sensor_clock)
++		ret = clk_set_rate(sensor->mclk, 6000000);
 +	if (!ret)
 +		ret = clk_set_rate(sensor->mclk, sensor_xclk);
 +	if (!ret)
