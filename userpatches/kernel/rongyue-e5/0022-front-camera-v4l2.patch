@@ -1,0 +1,1275 @@
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 22ea354..722f266 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -42,6 +42,14 @@ config VIDEO_RONGYUE_E5_CAMERA_PROBE
+ 	  Read the rear and front camera sensor IDs over I2C on the Rongyue E5.
+ 	  Build as a module and load it manually when identifying the sensors.
+ 
++config VIDEO_RONGYUE_E5_SC201CS
++	tristate "Rongyue E5 SC201CS front camera sensor"
++	depends on ARCH_SPRD && SPRD_CAMSYS_PD
++	select V4L2_CCI_I2C
++	help
++	  Support the SC201CS camera connected to the Rongyue E5 front
++	  camera slot.
++
+ config VIDEO_APTINA_PLL
+ 	tristate
+ 
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index e862f6a..a2c4acd 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -133,6 +133,7 @@ obj-$(CONFIG_VIDEO_RDACM20) += rdacm20.o
+ obj-$(CONFIG_VIDEO_RDACM21) += rdacm21.o
+ obj-$(CONFIG_VIDEO_RJ54N1) += rj54n1cb0c.o
+ obj-$(CONFIG_VIDEO_RONGYUE_E5_CAMERA_PROBE) += rongyue-e5-camera-probe.o
++obj-$(CONFIG_VIDEO_RONGYUE_E5_SC201CS) += sc201cs-e5.o
+ obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
+ obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+diff --git a/drivers/media/i2c/sc201cs-e5.c b/drivers/media/i2c/sc201cs-e5.c
+new file mode 100644
+index 0000000..29159bf
+--- /dev/null
++++ b/drivers/media/i2c/sc201cs-e5.c
+@@ -0,0 +1,425 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SmartSens SC201CS image sensor, as used in the Rongyue E5 front module.
++ * The 1600x1200 register sequence comes from the Ingenic SC201CS driver.
++ * Copyright (C) 2012 Ingenic Semiconductor Co., Ltd.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-subdev.h>
++
++#define SC201CS_REG_CHIP_ID CCI_REG16(0x3107)
++#define SC201CS_CHIP_ID 0xeb2c
++#define SC201CS_REG_MODE_SELECT CCI_REG8(0x0100)
++#define SC201CS_REG_RESET CCI_REG8(0x0103)
++#define SC201CS_XCLK 24000000
++#define SC201CS_WIDTH 1600
++#define SC201CS_HEIGHT 1200
++#define SC201CS_CODE MEDIA_BUS_FMT_SBGGR10_1X10
++
++struct sc201cs {
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct regmap *regmap;
++	struct clk *mclk, *gate, *parent;
++	struct gpio_desc *reset, *power_down;
++	struct regulator_bulk_data supplies[2];
++};
++
++static const struct cci_reg_sequence sc201cs_mode[] = {
++	{ CCI_REG8(0x36e9), 0x80 },
++	{ CCI_REG8(0x36ea), 0x0f },
++	{ CCI_REG8(0x36eb), 0x25 },
++	{ CCI_REG8(0x36ed), 0x04 },
++	{ CCI_REG8(0x36e9), 0x01 },
++	{ CCI_REG8(0x301f), 0x01 },
++	{ CCI_REG8(0x320e), 0x05 },
++	{ CCI_REG8(0x320f), 0xdc },
++	{ CCI_REG8(0x3248), 0x02 },
++	{ CCI_REG8(0x3253), 0x0a },
++	{ CCI_REG8(0x3301), 0xff },
++	{ CCI_REG8(0x3302), 0xff },
++	{ CCI_REG8(0x3303), 0x10 },
++	{ CCI_REG8(0x3306), 0x28 },
++	{ CCI_REG8(0x3307), 0x02 },
++	{ CCI_REG8(0x330a), 0x00 },
++	{ CCI_REG8(0x330b), 0xb0 },
++	{ CCI_REG8(0x3318), 0x02 },
++	{ CCI_REG8(0x3320), 0x06 },
++	{ CCI_REG8(0x3321), 0x02 },
++	{ CCI_REG8(0x3326), 0x12 },
++	{ CCI_REG8(0x3327), 0x0e },
++	{ CCI_REG8(0x3328), 0x03 },
++	{ CCI_REG8(0x3329), 0x0f },
++	{ CCI_REG8(0x3364), 0x0f },
++	{ CCI_REG8(0x33b3), 0x40 },
++	{ CCI_REG8(0x33f9), 0x2c },
++	{ CCI_REG8(0x33fb), 0x38 },
++	{ CCI_REG8(0x33fc), 0x0f },
++	{ CCI_REG8(0x33fd), 0x1f },
++	{ CCI_REG8(0x349f), 0x03 },
++	{ CCI_REG8(0x34a6), 0x01 },
++	{ CCI_REG8(0x34a7), 0x1f },
++	{ CCI_REG8(0x34a8), 0x40 },
++	{ CCI_REG8(0x34a9), 0x30 },
++	{ CCI_REG8(0x34ab), 0xa6 },
++	{ CCI_REG8(0x34ad), 0xa6 },
++	{ CCI_REG8(0x3622), 0x60 },
++	{ CCI_REG8(0x3625), 0x08 },
++	{ CCI_REG8(0x3630), 0xa8 },
++	{ CCI_REG8(0x3631), 0x84 },
++	{ CCI_REG8(0x3632), 0x90 },
++	{ CCI_REG8(0x3633), 0x43 },
++	{ CCI_REG8(0x3634), 0x09 },
++	{ CCI_REG8(0x3635), 0x82 },
++	{ CCI_REG8(0x3636), 0x48 },
++	{ CCI_REG8(0x3637), 0xe4 },
++	{ CCI_REG8(0x3641), 0x22 },
++	{ CCI_REG8(0x3670), 0x0e },
++	{ CCI_REG8(0x3674), 0xc0 },
++	{ CCI_REG8(0x3675), 0xc0 },
++	{ CCI_REG8(0x3676), 0xc0 },
++	{ CCI_REG8(0x3677), 0x86 },
++	{ CCI_REG8(0x3678), 0x88 },
++	{ CCI_REG8(0x3679), 0x8c },
++	{ CCI_REG8(0x367c), 0x01 },
++	{ CCI_REG8(0x367d), 0x0f },
++	{ CCI_REG8(0x367e), 0x01 },
++	{ CCI_REG8(0x367f), 0x0f },
++	{ CCI_REG8(0x3690), 0x43 },
++	{ CCI_REG8(0x3691), 0x43 },
++	{ CCI_REG8(0x3692), 0x53 },
++	{ CCI_REG8(0x369c), 0x01 },
++	{ CCI_REG8(0x369d), 0x1f },
++	{ CCI_REG8(0x3900), 0x0d },
++	{ CCI_REG8(0x3904), 0x06 },
++	{ CCI_REG8(0x3905), 0x98 },
++	{ CCI_REG8(0x391b), 0x81 },
++	{ CCI_REG8(0x391c), 0x10 },
++	{ CCI_REG8(0x391d), 0x19 },
++	{ CCI_REG8(0x3949), 0xc8 },
++	{ CCI_REG8(0x394b), 0x64 },
++	{ CCI_REG8(0x3952), 0x02 },
++	{ CCI_REG8(0x3e00), 0x00 },
++	{ CCI_REG8(0x3e01), 0x4d },
++	{ CCI_REG8(0x3e02), 0xe0 },
++	{ CCI_REG8(0x4502), 0x34 },
++	{ CCI_REG8(0x4509), 0x30 },
++};
++
++static int sc201cs_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct sc201cs *sensor = container_of(sd, struct sc201cs, sd);
++	int ret;
++
++	ret = regulator_enable(sensor->supplies[0].consumer);
++	if (ret)
++		return ret;
++	fsleep(1000);
++	ret = regulator_enable(sensor->supplies[1].consumer);
++	if (ret)
++		goto disable_io;
++	fsleep(10000);
++
++	ret = clk_set_parent(sensor->mclk, sensor->parent);
++	if (ret)
++		goto disable_supplies;
++	ret = clk_set_rate(sensor->mclk, SC201CS_XCLK);
++	if (ret)
++		goto disable_supplies;
++	ret = clk_prepare_enable(sensor->mclk);
++	if (ret)
++		goto disable_supplies;
++	ret = clk_prepare_enable(sensor->gate);
++	if (ret)
++		goto disable_mclk;
++
++	gpiod_set_value_cansleep(sensor->reset, 1);
++	gpiod_set_value_cansleep(sensor->power_down, 1);
++	fsleep(5000);
++
++	return 0;
++
++disable_mclk:
++	clk_disable_unprepare(sensor->mclk);
++disable_supplies:
++	regulator_disable(sensor->supplies[1].consumer);
++disable_io:
++	regulator_disable(sensor->supplies[0].consumer);
++	return ret;
++}
++
++static int sc201cs_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct sc201cs *sensor = container_of(sd, struct sc201cs, sd);
++
++	gpiod_set_value_cansleep(sensor->power_down, 0);
++	gpiod_set_value_cansleep(sensor->reset, 0);
++	clk_disable_unprepare(sensor->gate);
++	clk_disable_unprepare(sensor->mclk);
++	regulator_disable(sensor->supplies[1].consumer);
++	regulator_disable(sensor->supplies[0].consumer);
++	return 0;
++}
++
++static int sc201cs_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 u32 pad, u64 streams)
++{
++	struct sc201cs *sensor = container_of(sd, struct sc201cs, sd);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(sd->dev);
++	if (ret < 0)
++		return ret;
++
++	ret = cci_write(sensor->regmap, SC201CS_REG_RESET, 1, NULL);
++	if (!ret) {
++		fsleep(1000);
++		ret = cci_multi_reg_write(sensor->regmap, sc201cs_mode,
++					  ARRAY_SIZE(sc201cs_mode), NULL);
++	}
++	if (!ret)
++		ret = cci_write(sensor->regmap, SC201CS_REG_MODE_SELECT, 1, NULL);
++	if (ret)
++		pm_runtime_put_sync_suspend(sd->dev);
++
++	return ret;
++}
++
++static int sc201cs_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  u32 pad, u64 streams)
++{
++	struct sc201cs *sensor = container_of(sd, struct sc201cs, sd);
++	int ret;
++
++	ret = cci_write(sensor->regmap, SC201CS_REG_MODE_SELECT, 0, NULL);
++	pm_runtime_put_sync_suspend(sd->dev);
++	return ret;
++}
++
++static int sc201cs_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++
++	code->code = SC201CS_CODE;
++	return 0;
++}
++
++static int sc201cs_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index || fse->code != SC201CS_CODE)
++		return -EINVAL;
++
++	fse->min_width = fse->max_width = SC201CS_WIDTH;
++	fse->min_height = fse->max_height = SC201CS_HEIGHT;
++	return 0;
++}
++
++static int sc201cs_set_fmt(struct v4l2_subdev *sd,
++			   struct v4l2_subdev_state *state,
++			   struct v4l2_subdev_format *format)
++{
++	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, 0);
++
++	*fmt = (struct v4l2_mbus_framefmt) {
++		.width = SC201CS_WIDTH,
++		.height = SC201CS_HEIGHT,
++		.code = SC201CS_CODE,
++		.field = V4L2_FIELD_NONE,
++		.colorspace = V4L2_COLORSPACE_RAW,
++	};
++	format->format = *fmt;
++	return 0;
++}
++
++static int sc201cs_init_state(struct v4l2_subdev *sd,
++			      struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_format format = {
++		.which = V4L2_SUBDEV_FORMAT_TRY,
++	};
++
++	return sc201cs_set_fmt(sd, state, &format);
++}
++
++static const struct v4l2_subdev_internal_ops sc201cs_internal_ops = {
++	.init_state = sc201cs_init_state,
++};
++
++static const struct v4l2_subdev_pad_ops sc201cs_pad_ops = {
++	.enum_mbus_code = sc201cs_enum_mbus_code,
++	.enum_frame_size = sc201cs_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = sc201cs_set_fmt,
++	.enable_streams = sc201cs_enable_streams,
++	.disable_streams = sc201cs_disable_streams,
++};
++
++static const struct v4l2_subdev_video_ops sc201cs_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_ops sc201cs_ops = {
++	.pad = &sc201cs_pad_ops,
++	.video = &sc201cs_video_ops,
++};
++
++static int sc201cs_probe(struct i2c_client *client)
++{
++	static const int voltages[] = { 1800000, 2800000 };
++	struct device *dev = &client->dev;
++	struct i2c_client *sensor_client;
++	struct sc201cs *sensor;
++	unsigned int i;
++	u64 chip_id;
++	int ret;
++
++	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
++	if (!sensor)
++		return -ENOMEM;
++
++	v4l2_i2c_subdev_init(&sensor->sd, client, &sc201cs_ops);
++	sensor->sd.internal_ops = &sc201cs_internal_ops;
++	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	/* The stock DT assigns an address to the slot, separate from the sensor. */
++	sensor_client = devm_i2c_new_dummy_device(dev, client->adapter, 0x32);
++	if (IS_ERR(sensor_client))
++		return dev_err_probe(dev, PTR_ERR(sensor_client), "reserve sensor address\n");
++
++	sensor->regmap = devm_cci_regmap_init_i2c(sensor_client, 16);
++	if (IS_ERR(sensor->regmap))
++		return PTR_ERR(sensor->regmap);
++
++	sensor->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(sensor->reset))
++		return dev_err_probe(dev, PTR_ERR(sensor->reset), "get reset GPIO\n");
++	sensor->power_down = devm_gpiod_get(dev, "power-down", GPIOD_OUT_LOW);
++	if (IS_ERR(sensor->power_down))
++		return dev_err_probe(dev, PTR_ERR(sensor->power_down), "get power-down GPIO\n");
++
++	sensor->mclk = devm_clk_get(dev, "clk_src");
++	if (IS_ERR(sensor->mclk))
++		return dev_err_probe(dev, PTR_ERR(sensor->mclk), "get sensor clock\n");
++	sensor->gate = devm_clk_get(dev, "sensor_eb");
++	if (IS_ERR(sensor->gate))
++		return dev_err_probe(dev, PTR_ERR(sensor->gate), "get sensor gate\n");
++	sensor->parent = devm_clk_get(dev, "clk_48m");
++	if (IS_ERR(sensor->parent))
++		return dev_err_probe(dev, PTR_ERR(sensor->parent), "get 48 MHz parent\n");
++
++	sensor->supplies[0].supply = "vddio";
++	sensor->supplies[1].supply = "vddcama";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(sensor->supplies), sensor->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "get sensor supplies\n");
++
++	for (i = 0; i < ARRAY_SIZE(voltages); i++) {
++		struct regulator *supply = sensor->supplies[i].consumer;
++		int tolerance = regulator_get_linear_step(supply) / 2;
++
++		ret = regulator_set_voltage(supply, voltages[i] - tolerance,
++					    voltages[i] + tolerance);
++		if (ret)
++			return dev_err_probe(dev, ret, "set %s voltage\n",
++					     sensor->supplies[i].supply);
++	}
++
++	ret = sc201cs_power_on(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "power up the sensor\n");
++
++	ret = cci_read(sensor->regmap, SC201CS_REG_CHIP_ID, &chip_id, NULL);
++	if (ret)
++		goto power_off;
++	if (chip_id != SC201CS_CHIP_ID) {
++		dev_err(dev, "unexpected sensor ID %#06llx\n", chip_id);
++		ret = -ENODEV;
++		goto power_off;
++	}
++
++	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
++	if (ret)
++		goto power_off;
++
++	ret = v4l2_subdev_init_finalize(&sensor->sd);
++	if (ret)
++		goto clean_entity;
++
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++	ret = v4l2_async_register_subdev(&sensor->sd);
++	if (ret)
++		goto disable_runtime_pm;
++	pm_runtime_idle(dev);
++
++	dev_info(dev, "SC201CS front sensor detected, chip ID %#06llx\n", chip_id);
++	return 0;
++
++disable_runtime_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++	v4l2_subdev_cleanup(&sensor->sd);
++clean_entity:
++	media_entity_cleanup(&sensor->sd.entity);
++power_off:
++	sc201cs_power_off(dev);
++	return ret;
++}
++
++static void sc201cs_remove(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++
++	v4l2_async_unregister_subdev(sd);
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev))
++		sc201cs_power_off(dev);
++	pm_runtime_set_suspended(dev);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++}
++
++static const struct dev_pm_ops sc201cs_pm_ops = {
++	RUNTIME_PM_OPS(sc201cs_power_off, sc201cs_power_on, NULL)
++};
++
++static const struct of_device_id sc201cs_of_match[] = {
++	{ .compatible = "sprd,sensor-sub" },
++	{ }
++};
++
++static struct i2c_driver sc201cs_driver = {
++	.driver = {
++		.name = "sc201cs-e5",
++		.of_match_table = sc201cs_of_match,
++		.suppress_bind_attrs = true,
++		.pm = pm_ptr(&sc201cs_pm_ops),
++	},
++	.probe = sc201cs_probe,
++	.remove = sc201cs_remove,
++};
++module_i2c_driver(sc201cs_driver);
++
++MODULE_DESCRIPTION("Rongyue E5 SC201CS image sensor");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/Kconfig b/drivers/media/platform/Kconfig
+index 2c7699b..b44e42d 100644
+--- a/drivers/media/platform/Kconfig
++++ b/drivers/media/platform/Kconfig
+@@ -86,6 +86,7 @@ source "drivers/media/platform/raspberrypi/Kconfig"
+ source "drivers/media/platform/renesas/Kconfig"
+ source "drivers/media/platform/rockchip/Kconfig"
+ source "drivers/media/platform/samsung/Kconfig"
++source "drivers/media/platform/sprd/Kconfig"
+ source "drivers/media/platform/st/Kconfig"
+ source "drivers/media/platform/sunxi/Kconfig"
+ source "drivers/media/platform/synopsys/Kconfig"
+diff --git a/drivers/media/platform/Makefile b/drivers/media/platform/Makefile
+index d47c47d..da36427 100644
+--- a/drivers/media/platform/Makefile
++++ b/drivers/media/platform/Makefile
+@@ -29,6 +29,7 @@ obj-y += raspberrypi/
+ obj-y += renesas/
+ obj-y += rockchip/
+ obj-y += samsung/
++obj-y += sprd/
+ obj-y += st/
+ obj-y += sunxi/
+ obj-y += synopsys/
+diff --git a/drivers/media/platform/sprd/Kconfig b/drivers/media/platform/sprd/Kconfig
+new file mode 100644
+index 0000000..978addf
+--- /dev/null
++++ b/drivers/media/platform/sprd/Kconfig
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config VIDEO_UMS9621_DCAM
++	tristate "Unisoc UMS9621 camera capture"
++	depends on V4L_PLATFORM_DRIVERS && VIDEO_DEV && VIDEO_V4L2_SUBDEV_API
++	depends on ARCH_SPRD && SPRD_CAMSYS_PD && OF && HAS_DMA
++	select V4L2_ASYNC
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  Capture Bayer frames from the Rongyue E5 front camera through
++	  the Unisoc UMS9621 CSI receiver and DCAM.
+diff --git a/drivers/media/platform/sprd/Makefile b/drivers/media/platform/sprd/Makefile
+new file mode 100644
+index 0000000..6e4051f
+--- /dev/null
++++ b/drivers/media/platform/sprd/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_VIDEO_UMS9621_DCAM) += ums9621-dcam.o
+diff --git a/drivers/media/platform/sprd/ums9621-dcam.c b/drivers/media/platform/sprd/ums9621-dcam.c
+new file mode 100644
+index 0000000..95fc2d0
+--- /dev/null
++++ b/drivers/media/platform/sprd/ums9621-dcam.c
+@@ -0,0 +1,758 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * UMS9621 DCAM RAW capture with the Rongyue E5 stock device tree.
++ *
++ * CSI and DCAM register sequences adapted from the Qogirn6L Android
++ * camera driver. Copyright (C) 2021-2022 UNISOC Communications Inc.
++ */
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/iopoll.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-subdev.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++#define CSI_LANES		0x04
++#define CSI_PHY_POWER		0x08
++#define CSI_PHY_RESET		0x0c
++#define CSI_RESET		0x10
++#define CSI_PHY_STATE		0x18
++#define CSI_ERR0		0x20
++#define CSI_ERR1		0x24
++#define CSI_MASK0		0x28
++#define CSI_MASK1		0x2c
++#define CSI_TEST_MASTER		0x48
++#define CSI_MODE		0x70
++#define CSI_MASK2		0x78
++#define CSI_TEST_SLAVE		0xa0
++
++#define CAM_AHB_ENABLE		0x0c
++#define CAM_AHB_PHY_CLOCKS	(BIT(15) | BIT(12) | BIT(2))
++#define AON_CPHY_CLOCK		0x13c
++#define AON_CPHY_CLOCK_ENABLE	BIT(15)
++#define AON_PHY_APB_ENABLE	0x0c
++#define AON_PHY_APB_CLOCK	BIT(2)
++#define PHY_MASTER_CTRL		0x58
++#define PHY_MASTER_ENABLE	BIT(7)
++#define PHY_MASTER_TEST_CLEAR	BIT(0)
++#define PHY_SPLIT_MODE		0x5c
++#define PHY_COMBINED		BIT(4)
++#define PHY_DEBUG		0xa8
++#define PHY_DEBUG_TEST_CLEAR	BIT(0)
++
++#define DCAM_SWITCH_INPUT	GENMASK(15, 13)
++#define DCAM_SWITCH_DISCONNECT	BIT(31)
++#define DCAM_SWITCH_IDLE	BIT(30)
++#define DCAM_SWITCH_FORCE	BIT(5)
++#define CSI_2P2_MASTER_INPUT	2
++#define DCAM1_SWITCH		4
++
++#define DCAM_CONTROL		0x02c
++#define DCAM_COPY_REGISTERS	0x1555
++#define DCAM_INT0_ENABLE	0x034
++#define DCAM_INT0_CLEAR		0x038
++#define DCAM_INT0_RAW		0x03c
++#define DCAM_INT1_ENABLE	0x044
++#define DCAM_INT1_CLEAR		0x048
++#define DCAM_PATH_BUSY		0x064
++#define DCAM_PATH_STOP		0x068
++#define DCAM_SRAM_CTRL		0x06c
++#define DCAM_PATH_SEL		0x090
++#define DCAM_MIPI_CFG		0x410
++#define DCAM_MIPI_START		0x414
++#define DCAM_MIPI_END		0x418
++#define DCAM_IMAGE_CONTROL	0x41c
++#define DCAM_MIPI_CFG2		0x43c
++#define DCAM_RAW_EXPAND		0x1010
++#define DCAM_BIN_CTRL		0x1110
++#define DCAM_RAW_CROP		0x2210
++#define DCAM_RAW_WIDTH_CTRL	0x2310
++#define DCAM_RAW_CFG		0x5810
++#define DCAM_RAW_SIZE		0x5814
++#define DCAM_RAW_ADDRESS	0x5820
++
++#define DCAM_INT_RAW_DONE	BIT(8)
++#define DCAM_INT_CAPTURE_ERROR	(BIT(5) | BIT(6) | BIT(7))
++#define DCAM_MIPI_ENABLE	BIT(0)
++#define DCAM_MIPI_RAW		BIT(1)
++#define DCAM_RAW_ORIGINAL	BIT(13)
++#define DCAM_RAW_PITCH		GENMASK(30, 20)
++#define DCAM_RAW_SINGLE		BIT(6)
++#define DCAM_RAW_HALFWORD	BIT(2)
++#define DCAM_RAW_BYPASS		BIT(0)
++#define DCAM_RAW10_DATA_TYPE	0x2b
++#define DCAM_WIDTH		1600
++#define DCAM_HEIGHT		1200
++#define DCAM_STRIDE		(DCAM_WIDTH * 2)
++#define DCAM_FRAME_SIZE		(DCAM_STRIDE * DCAM_HEIGHT)
++
++struct ums9621_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++};
++
++struct ums9621_dcam {
++	struct device *dev;
++	void __iomem *base, *csi;
++	struct regmap *ahb, *aon, *phy, *csi_switch;
++	struct clk_bulk_data clocks[9];
++	struct clk_bulk_data parents[4];
++	u32 reset_reg, reset_mask;
++	u32 ahb_saved, aon_cphy_saved, aon_apb_saved;
++	struct v4l2_device v4l2;
++	struct video_device video;
++	struct v4l2_async_notifier notifier;
++	struct v4l2_subdev *sensor;
++	struct vb2_queue queue;
++	struct mutex lock;
++	spinlock_t queue_lock;
++	struct list_head pending;
++	struct work_struct work;
++	bool running;
++	u32 sequence;
++};
++
++static void ums9621_update(void __iomem *address, u32 mask, u32 value)
++{
++	writel((readl(address) & ~mask) | (value & mask), address);
++}
++
++static int ums9621_reset(struct ums9621_dcam *cam)
++{
++	int ret;
++
++	ret = regmap_set_bits(cam->ahb, cam->reset_reg, cam->reset_mask);
++	if (ret)
++		return ret;
++	udelay(10);
++	return regmap_clear_bits(cam->ahb, cam->reset_reg, cam->reset_mask);
++}
++
++static void ums9621_csi_restore_clocks(struct ums9621_dcam *cam)
++{
++	regmap_update_bits(cam->ahb, CAM_AHB_ENABLE, CAM_AHB_PHY_CLOCKS,
++			   cam->ahb_saved);
++	regmap_update_bits(cam->aon, AON_CPHY_CLOCK, AON_CPHY_CLOCK_ENABLE,
++			   cam->aon_cphy_saved);
++	regmap_update_bits(cam->aon, AON_PHY_APB_ENABLE, AON_PHY_APB_CLOCK,
++			   cam->aon_apb_saved);
++}
++
++static void ums9621_csi_stop(struct ums9621_dcam *cam)
++{
++	ums9621_update(cam->csi + CSI_PHY_POWER, BIT(0), 0);
++	ums9621_update(cam->csi + CSI_PHY_RESET, BIT(0), 0);
++	regmap_clear_bits(cam->phy, PHY_MASTER_CTRL, PHY_MASTER_ENABLE);
++	ums9621_csi_restore_clocks(cam);
++}
++
++static int ums9621_csi_start(struct ums9621_dcam *cam)
++{
++	int ret;
++
++	ret = regmap_read(cam->ahb, CAM_AHB_ENABLE, &cam->ahb_saved);
++	if (ret)
++		return ret;
++	ret = regmap_read(cam->aon, AON_CPHY_CLOCK, &cam->aon_cphy_saved);
++	if (ret)
++		return ret;
++	ret = regmap_read(cam->aon, AON_PHY_APB_ENABLE, &cam->aon_apb_saved);
++	if (ret)
++		return ret;
++	ret = regmap_set_bits(cam->ahb, CAM_AHB_ENABLE, CAM_AHB_PHY_CLOCKS);
++	if (ret)
++		goto restore_clocks;
++	ret = regmap_set_bits(cam->aon, AON_CPHY_CLOCK, AON_CPHY_CLOCK_ENABLE);
++	if (ret)
++		goto restore_clocks;
++	ret = regmap_set_bits(cam->aon, AON_PHY_APB_ENABLE, AON_PHY_APB_CLOCK);
++	if (ret)
++		goto restore_clocks;
++
++	ret = regmap_set_bits(cam->phy, PHY_MASTER_CTRL, PHY_MASTER_ENABLE);
++	if (ret)
++		goto restore_clocks;
++	ret = regmap_clear_bits(cam->phy, PHY_SPLIT_MODE, PHY_COMBINED);
++	if (ret) {
++		regmap_clear_bits(cam->phy, PHY_MASTER_CTRL, PHY_MASTER_ENABLE);
++		goto restore_clocks;
++	}
++
++	ums9621_update(cam->csi + CSI_RESET, BIT(0), 0);
++	ums9621_update(cam->csi + CSI_RESET, BIT(0), BIT(0));
++	ums9621_update(cam->csi + CSI_PHY_POWER, BIT(0), BIT(0));
++	ums9621_update(cam->csi + CSI_PHY_RESET, BIT(0), 0);
++	ums9621_update(cam->csi + CSI_PHY_RESET, BIT(0), BIT(0));
++
++	regmap_set_bits(cam->phy, PHY_DEBUG, PHY_DEBUG_TEST_CLEAR);
++	ums9621_update(cam->csi + CSI_TEST_MASTER, BIT(0), BIT(0));
++	ums9621_update(cam->csi + CSI_TEST_SLAVE, BIT(0), BIT(0));
++	regmap_clear_bits(cam->phy, PHY_DEBUG, PHY_DEBUG_TEST_CLEAR);
++	ums9621_update(cam->csi + CSI_TEST_MASTER, BIT(0), 0);
++	ums9621_update(cam->csi + CSI_TEST_SLAVE, BIT(0), 0);
++
++	/* The front sensor has one D-PHY lane on the master half. */
++	ums9621_update(cam->csi + CSI_MODE, BIT(6) | BIT(5), BIT(6) | BIT(5));
++	regmap_set_bits(cam->phy, PHY_MASTER_CTRL, PHY_MASTER_TEST_CLEAR);
++	udelay(1);
++	regmap_clear_bits(cam->phy, PHY_MASTER_CTRL, PHY_MASTER_TEST_CLEAR);
++	ums9621_update(cam->csi + CSI_LANES, BIT(0), 0);
++	writel(0x1ffffff, cam->csi + CSI_MASK0);
++	writel(0xffffff, cam->csi + CSI_MASK1);
++	writel(7, cam->csi + CSI_MASK2);
++	return 0;
++
++restore_clocks:
++	ums9621_csi_restore_clocks(cam);
++	return ret;
++}
++
++static int ums9621_route(struct ums9621_dcam *cam, bool connect)
++{
++	u32 value;
++	int ret;
++
++	if (connect) {
++		ret = regmap_update_bits(cam->csi_switch, DCAM1_SWITCH,
++					 DCAM_SWITCH_INPUT | DCAM_SWITCH_FORCE,
++					 FIELD_PREP(DCAM_SWITCH_INPUT, CSI_2P2_MASTER_INPUT) |
++					 DCAM_SWITCH_FORCE);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_update_bits(cam->csi_switch, DCAM1_SWITCH,
++				 DCAM_SWITCH_DISCONNECT,
++				 connect ? 0 : DCAM_SWITCH_DISCONNECT);
++	if (ret)
++		return ret;
++
++	return regmap_read_poll_timeout(cam->csi_switch, DCAM1_SWITCH, value,
++					!!(value & DCAM_SWITCH_IDLE) == !connect,
++					1000, 100000);
++}
++
++static int ums9621_capture(struct ums9621_dcam *cam, dma_addr_t dma)
++{
++	const u32 raw = FIELD_PREP(DCAM_RAW_PITCH, DCAM_STRIDE / 16) |
++			DCAM_RAW_ORIGINAL | DCAM_RAW_SINGLE | DCAM_RAW_HALFWORD;
++	void __iomem *base = cam->base;
++	u32 status, busy;
++	int ret, stop_ret;
++
++	writel(0, base + DCAM_INT0_ENABLE);
++	writel(0, base + DCAM_INT1_ENABLE);
++	writel(U32_MAX, base + DCAM_INT0_CLEAR);
++	writel(U32_MAX, base + DCAM_INT1_CLEAR);
++
++	writel(0, base + DCAM_SRAM_CTRL);
++	writel(DCAM_MIPI_RAW, base + DCAM_MIPI_CFG);
++	writel(0, base + DCAM_MIPI_START);
++	writel((DCAM_HEIGHT - 1) << 16 | (DCAM_WIDTH - 1), base + DCAM_MIPI_END);
++	writel(BIT(16) | DCAM_WIDTH, base + DCAM_MIPI_CFG2);
++	writel(DCAM_RAW10_DATA_TYPE << 8 | 1, base + DCAM_IMAGE_CONTROL);
++	writel(1, base + DCAM_BIN_CTRL);
++	writel(1, base + DCAM_RAW_CROP);
++	writel(4 << 4, base + DCAM_RAW_EXPAND);
++	writel(1 << 4, base + DCAM_RAW_WIDTH_CTRL);
++	writel(BIT(28), base + DCAM_PATH_SEL);
++	writel(DCAM_HEIGHT << 16 | DCAM_WIDTH, base + DCAM_RAW_SIZE);
++	writel(lower_32_bits(dma), base + DCAM_RAW_ADDRESS);
++	writel(raw, base + DCAM_RAW_CFG);
++	writel(DCAM_COPY_REGISTERS, base + DCAM_CONTROL);
++	writel(DCAM_MIPI_RAW | DCAM_MIPI_ENABLE, base + DCAM_MIPI_CFG);
++
++	ret = readl_poll_timeout(base + DCAM_INT0_RAW, status,
++				 status & (DCAM_INT_RAW_DONE | DCAM_INT_CAPTURE_ERROR),
++				 500, 350000);
++	if (!ret && (status & DCAM_INT_CAPTURE_ERROR))
++		ret = -EIO;
++
++	writel(DCAM_MIPI_RAW, base + DCAM_MIPI_CFG);
++	writel(GENMASK(18, 0), base + DCAM_PATH_STOP);
++	stop_ret = readl_poll_timeout(base + DCAM_PATH_BUSY, busy,
++				      !(busy & GENMASK(14, 0)), 500, 100000);
++	if (ret || stop_ret)
++		dev_err_ratelimited(cam->dev,
++				    "capture status %#x busy %#x CSI state %#x errors %#x/%#x\n",
++				    status, busy, readl(cam->csi + CSI_PHY_STATE),
++				    readl(cam->csi + CSI_ERR0), readl(cam->csi + CSI_ERR1));
++	writel(raw | DCAM_RAW_BYPASS, base + DCAM_RAW_CFG);
++	writel(U32_MAX, base + DCAM_INT0_CLEAR);
++	if (stop_ret) {
++		ums9621_reset(cam);
++		return stop_ret;
++	}
++
++	return ret;
++}
++
++static void ums9621_capture_work(struct work_struct *work)
++{
++	struct ums9621_dcam *cam = container_of(work, struct ums9621_dcam, work);
++	struct ums9621_buffer *buffer;
++	unsigned long flags;
++	dma_addr_t address;
++	int ret;
++
++	for (;;) {
++		spin_lock_irqsave(&cam->queue_lock, flags);
++		buffer = list_first_entry_or_null(&cam->pending, struct ums9621_buffer, list);
++		if (!cam->running || !buffer) {
++			spin_unlock_irqrestore(&cam->queue_lock, flags);
++			return;
++		}
++		list_del(&buffer->list);
++		spin_unlock_irqrestore(&cam->queue_lock, flags);
++
++		address = vb2_dma_contig_plane_dma_addr(&buffer->vb.vb2_buf, 0);
++		ret = ums9621_capture(cam, address);
++		buffer->vb.vb2_buf.timestamp = ktime_get_ns();
++		buffer->vb.sequence = cam->sequence++;
++		buffer->vb.field = V4L2_FIELD_NONE;
++		vb2_buffer_done(&buffer->vb.vb2_buf,
++				ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++	}
++}
++
++static void ums9621_return_buffers(struct ums9621_dcam *cam,
++				  enum vb2_buffer_state state)
++{
++	struct ums9621_buffer *buffer, *next;
++
++	list_for_each_entry_safe(buffer, next, &cam->pending, list) {
++		list_del(&buffer->list);
++		vb2_buffer_done(&buffer->vb.vb2_buf, state);
++	}
++}
++
++static int ums9621_queue_setup(struct vb2_queue *q, unsigned int *buffers,
++			       unsigned int *planes, unsigned int sizes[],
++			       struct device *alloc_devs[])
++{
++	if (*planes)
++		return *planes == 1 && sizes[0] >= DCAM_FRAME_SIZE ? 0 : -EINVAL;
++
++	*planes = 1;
++	sizes[0] = DCAM_FRAME_SIZE;
++	return 0;
++}
++
++static int ums9621_buffer_prepare(struct vb2_buffer *vb)
++{
++	if (vb2_plane_size(vb, 0) < DCAM_FRAME_SIZE)
++		return -EINVAL;
++
++	vb2_set_plane_payload(vb, 0, DCAM_FRAME_SIZE);
++	return 0;
++}
++
++static void ums9621_buffer_queue(struct vb2_buffer *vb)
++{
++	struct ums9621_dcam *cam = vb2_get_drv_priv(vb->vb2_queue);
++	struct ums9621_buffer *buffer =
++		container_of(to_vb2_v4l2_buffer(vb), struct ums9621_buffer, vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&cam->queue_lock, flags);
++	list_add_tail(&buffer->list, &cam->pending);
++	if (cam->running)
++		schedule_work(&cam->work);
++	spin_unlock_irqrestore(&cam->queue_lock, flags);
++}
++
++static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct ums9621_dcam *cam = vb2_get_drv_priv(q);
++	unsigned long flags;
++	unsigned int i;
++	int ret;
++
++	if (!cam->sensor) {
++		ret = -ENOLINK;
++		goto return_buffers;
++	}
++
++	ret = pm_runtime_resume_and_get(cam->dev);
++	if (ret < 0)
++		goto return_buffers;
++
++	for (i = 0; i < ARRAY_SIZE(cam->parents); i++) {
++		ret = clk_set_parent(cam->clocks[i].clk, cam->parents[i].clk);
++		if (ret)
++			goto put_power;
++	}
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(cam->clocks), cam->clocks);
++	if (ret)
++		goto put_power;
++
++	ret = ums9621_reset(cam);
++	if (ret)
++		goto disable_clocks;
++	ret = ums9621_csi_start(cam);
++	if (ret)
++		goto disable_clocks;
++	ret = ums9621_route(cam, true);
++	if (ret)
++		goto disconnect;
++
++	ret = v4l2_subdev_enable_streams(cam->sensor, 0, BIT_ULL(0));
++	if (ret)
++		goto disconnect;
++
++	cam->sequence = 0;
++	spin_lock_irqsave(&cam->queue_lock, flags);
++	cam->running = true;
++	schedule_work(&cam->work);
++	spin_unlock_irqrestore(&cam->queue_lock, flags);
++	return 0;
++
++disconnect:
++	ums9621_route(cam, false);
++	ums9621_csi_stop(cam);
++disable_clocks:
++	clk_bulk_disable_unprepare(ARRAY_SIZE(cam->clocks), cam->clocks);
++put_power:
++	pm_runtime_put_sync_suspend(cam->dev);
++return_buffers:
++	ums9621_return_buffers(cam, VB2_BUF_STATE_QUEUED);
++	return dev_err_probe(cam->dev, ret, "start front camera stream\n");
++}
++
++static void ums9621_stop_capture(struct ums9621_dcam *cam)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&cam->queue_lock, flags);
++	if (!cam->running) {
++		spin_unlock_irqrestore(&cam->queue_lock, flags);
++		return;
++	}
++	cam->running = false;
++	spin_unlock_irqrestore(&cam->queue_lock, flags);
++	cancel_work_sync(&cam->work);
++
++	v4l2_subdev_disable_streams(cam->sensor, 0, BIT_ULL(0));
++	ums9621_route(cam, false);
++	ums9621_csi_stop(cam);
++	clk_bulk_disable_unprepare(ARRAY_SIZE(cam->clocks), cam->clocks);
++	pm_runtime_put_sync_suspend(cam->dev);
++}
++
++static void ums9621_stop_streaming(struct vb2_queue *q)
++{
++	struct ums9621_dcam *cam = vb2_get_drv_priv(q);
++
++	ums9621_stop_capture(cam);
++	ums9621_return_buffers(cam, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops ums9621_queue_ops = {
++	.queue_setup = ums9621_queue_setup,
++	.buf_prepare = ums9621_buffer_prepare,
++	.buf_queue = ums9621_buffer_queue,
++	.start_streaming = ums9621_start_streaming,
++	.stop_streaming = ums9621_stop_streaming,
++};
++
++static int ums9621_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
++{
++	struct ums9621_dcam *cam = video_drvdata(file);
++
++	strscpy(cap->driver, "ums9621-dcam", sizeof(cap->driver));
++	strscpy(cap->card, "Rongyue E5 front camera", sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", dev_name(cam->dev));
++	return 0;
++}
++
++static int ums9621_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *fmt)
++{
++	if (fmt->index)
++		return -EINVAL;
++
++	fmt->pixelformat = V4L2_PIX_FMT_SBGGR10;
++	return 0;
++}
++
++static int ums9621_get_fmt(struct file *file, void *priv, struct v4l2_format *fmt)
++{
++	fmt->fmt.pix = (struct v4l2_pix_format) {
++		.width = DCAM_WIDTH,
++		.height = DCAM_HEIGHT,
++		.bytesperline = DCAM_STRIDE,
++		.sizeimage = DCAM_FRAME_SIZE,
++		.pixelformat = V4L2_PIX_FMT_SBGGR10,
++		.field = V4L2_FIELD_NONE,
++		.colorspace = V4L2_COLORSPACE_RAW,
++	};
++
++	return 0;
++}
++
++static int ums9621_set_fmt(struct file *file, void *priv, struct v4l2_format *fmt)
++{
++	struct ums9621_dcam *cam = video_drvdata(file);
++
++	if (vb2_is_busy(&cam->queue))
++		return -EBUSY;
++
++	return ums9621_get_fmt(file, priv, fmt);
++}
++
++static const struct v4l2_ioctl_ops ums9621_ioctl_ops = {
++	.vidioc_querycap = ums9621_querycap,
++	.vidioc_enum_fmt_vid_cap = ums9621_enum_fmt,
++	.vidioc_g_fmt_vid_cap = ums9621_get_fmt,
++	.vidioc_try_fmt_vid_cap = ums9621_get_fmt,
++	.vidioc_s_fmt_vid_cap = ums9621_set_fmt,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++};
++
++static const struct v4l2_file_operations ums9621_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.read = vb2_fop_read,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++static int ums9621_sensor_bound(struct v4l2_async_notifier *notifier,
++				struct v4l2_subdev *sd, struct v4l2_async_connection *asc)
++{
++	struct ums9621_dcam *cam = container_of(notifier, struct ums9621_dcam, notifier);
++
++	mutex_lock(&cam->lock);
++	cam->sensor = sd;
++	mutex_unlock(&cam->lock);
++	return 0;
++}
++
++static void ums9621_sensor_unbind(struct v4l2_async_notifier *notifier,
++				  struct v4l2_subdev *sd, struct v4l2_async_connection *asc)
++{
++	struct ums9621_dcam *cam = container_of(notifier, struct ums9621_dcam, notifier);
++
++	mutex_lock(&cam->lock);
++	if (vb2_start_streaming_called(&cam->queue)) {
++		ums9621_stop_capture(cam);
++		ums9621_return_buffers(cam, VB2_BUF_STATE_ERROR);
++		vb2_queue_error(&cam->queue);
++	}
++	cam->sensor = NULL;
++	mutex_unlock(&cam->lock);
++}
++
++static const struct v4l2_async_notifier_operations ums9621_notifier_ops = {
++	.bound = ums9621_sensor_bound,
++	.unbind = ums9621_sensor_unbind,
++};
++
++static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *cam,
++			     struct device_node *sensor_node)
++{
++	static const char * const clock_ids[] = {
++		"dcam_clk", "dcam_axi_clk", "dcam_mtx_clk", "dcam_blk_cfg_clk",
++		"dcam_eb", "dcam_mtx_en", "dcam_blk_cfg_en", "dcam_tck_en",
++	};
++	static const char * const parent_ids[] = {
++		"dcam_clk_parent", "dcam_axi_clk_parent", "dcam_mtx_clk_parent",
++		"dcam_blk_cfg_clk_parent",
++	};
++	struct device *dev = cam->dev;
++	struct device_node *csi_node __free(device_node) = NULL;
++	struct resource res;
++	u32 route[2], phy_id;
++	unsigned int i;
++	int ret;
++
++	csi_node = of_parse_phandle(sensor_node, "csi", 0);
++	if (!csi_node)
++		return -ENODEV;
++	ret = of_property_read_u32(sensor_node, "sprd,phyid", &phy_id);
++	if (ret || phy_id != 3)
++		return -EINVAL;
++
++	cam->base = devm_platform_ioremap_resource_byname(pdev, "dcam1_reg");
++	if (IS_ERR(cam->base))
++		return PTR_ERR(cam->base);
++	ret = of_address_to_resource(csi_node, 0, &res);
++	if (ret)
++		return ret;
++	cam->csi = devm_ioremap_resource(dev, &res);
++	if (IS_ERR(cam->csi))
++		return PTR_ERR(cam->csi);
++
++	cam->ahb = syscon_regmap_lookup_by_phandle_args(dev->of_node, "dcam1_reset", 2, route);
++	if (IS_ERR(cam->ahb))
++		return PTR_ERR(cam->ahb);
++	cam->reset_reg = route[0];
++	cam->reset_mask = route[1];
++	ret = of_property_read_u32_index(dev->of_node, "dcam1_mipi_reset", 2, &route[1]);
++	if (ret)
++		return ret;
++	cam->reset_mask |= route[1];
++
++	cam->csi_switch = syscon_regmap_lookup_by_phandle(dev->of_node, "sprd,csi-switch");
++	if (IS_ERR(cam->csi_switch))
++		return PTR_ERR(cam->csi_switch);
++	cam->aon = syscon_regmap_lookup_by_phandle(csi_node, "sprd,aon-apb-syscon");
++	if (IS_ERR(cam->aon))
++		return PTR_ERR(cam->aon);
++	cam->phy = syscon_regmap_lookup_by_phandle(csi_node, "sprd,anlg_phy_g4l_controller");
++	if (IS_ERR(cam->phy))
++		return PTR_ERR(cam->phy);
++
++	for (i = 0; i < ARRAY_SIZE(clock_ids); i++)
++		cam->clocks[i].id = clock_ids[i];
++	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(clock_ids), cam->clocks);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(parent_ids); i++)
++		cam->parents[i].id = parent_ids[i];
++	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(parent_ids), cam->parents);
++	if (ret)
++		return ret;
++	i = ARRAY_SIZE(clock_ids);
++	cam->clocks[i].clk =
++		devm_get_clk_from_child(dev, csi_node, "clk_csi_eb");
++	return PTR_ERR_OR_ZERO(cam->clocks[i].clk);
++}
++
++static int ums9621_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *sensor_node __free(device_node) = NULL;
++	struct v4l2_async_connection *asc;
++	struct ums9621_dcam *cam;
++	int ret;
++
++	sensor_node = of_find_compatible_node(NULL, NULL, "sprd,sensor-sub");
++	if (!sensor_node)
++		return -ENODEV;
++
++	cam = devm_kzalloc(dev, sizeof(*cam), GFP_KERNEL);
++	if (!cam)
++		return -ENOMEM;
++	cam->dev = dev;
++	platform_set_drvdata(pdev, cam);
++
++	ret = ums9621_resources(pdev, cam, sensor_node);
++	if (ret)
++		return dev_err_probe(dev, ret, "get DCAM and front CSI resources\n");
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return dev_err_probe(dev, ret, "set DCAM DMA mask\n");
++
++	mutex_init(&cam->lock);
++	spin_lock_init(&cam->queue_lock);
++	INIT_LIST_HEAD(&cam->pending);
++	INIT_WORK(&cam->work, ums9621_capture_work);
++
++	cam->queue = (struct vb2_queue) {
++		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++		.io_modes = VB2_MMAP | VB2_READ,
++		.ops = &ums9621_queue_ops,
++		.mem_ops = &vb2_dma_contig_memops,
++		.buf_struct_size = sizeof(struct ums9621_buffer),
++		.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC,
++		.dev = dev,
++		.drv_priv = cam,
++		.lock = &cam->lock,
++		.min_queued_buffers = 1,
++	};
++	ret = vb2_queue_init(&cam->queue);
++	if (ret)
++		return ret;
++
++	ret = v4l2_device_register(dev, &cam->v4l2);
++	if (ret)
++		return ret;
++	v4l2_async_nf_init(&cam->notifier, &cam->v4l2);
++	cam->notifier.ops = &ums9621_notifier_ops;
++	asc = v4l2_async_nf_add_fwnode(&cam->notifier, of_fwnode_handle(sensor_node),
++				     struct v4l2_async_connection);
++	if (IS_ERR(asc)) {
++		ret = PTR_ERR(asc);
++		goto cleanup_notifier;
++	}
++	ret = v4l2_async_nf_register(&cam->notifier);
++	if (ret)
++		goto cleanup_notifier;
++
++	strscpy(cam->video.name, "Rongyue E5 front camera", sizeof(cam->video.name));
++	cam->video.v4l2_dev = &cam->v4l2;
++	cam->video.fops = &ums9621_fops;
++	cam->video.ioctl_ops = &ums9621_ioctl_ops;
++	cam->video.queue = &cam->queue;
++	cam->video.lock = &cam->lock;
++	cam->video.release = video_device_release_empty;
++	cam->video.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
++				 V4L2_CAP_READWRITE;
++	video_set_drvdata(&cam->video, cam);
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++
++	ret = video_register_device(&cam->video, VFL_TYPE_VIDEO, -1);
++	if (!ret) {
++		pm_runtime_idle(dev);
++		return 0;
++	}
++
++	pm_runtime_disable(dev);
++	v4l2_async_nf_unregister(&cam->notifier);
++cleanup_notifier:
++	v4l2_async_nf_cleanup(&cam->notifier);
++	v4l2_device_unregister(&cam->v4l2);
++	return ret;
++}
++
++static void ums9621_remove(struct platform_device *pdev)
++{
++	struct ums9621_dcam *cam = platform_get_drvdata(pdev);
++
++	vb2_video_unregister_device(&cam->video);
++	v4l2_async_nf_unregister(&cam->notifier);
++	v4l2_async_nf_cleanup(&cam->notifier);
++	v4l2_device_unregister(&cam->v4l2);
++	pm_runtime_disable(cam->dev);
++}
++
++static const struct of_device_id ums9621_of_match[] = {
++	{ .compatible = "sprd,qogirn6l-cam" },
++	{ }
++};
++
++static struct platform_driver ums9621_driver = {
++	.probe = ums9621_probe,
++	.remove = ums9621_remove,
++	.driver = {
++		.name = "ums9621-dcam",
++		.of_match_table = ums9621_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(ums9621_driver);
++
++MODULE_DESCRIPTION("UMS9621 DCAM front camera RAW capture");
++MODULE_LICENSE("GPL");
