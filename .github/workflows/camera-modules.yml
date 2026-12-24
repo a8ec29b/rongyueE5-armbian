@@ -44,15 +44,17 @@ jobs:
           LOCALVERSION: -edge-rongyue-e5
           KBUILD_MODPOST_WARN: 1
         run: |
-          scripts/config --disable LOCALVERSION_AUTO
+          scripts/config --disable LOCALVERSION_AUTO --disable CMA --disable DMA_CMA
           make olddefconfig
           make -j"$(nproc)" modules_prepare
           grep -x CONFIG_VIDEO_RONGYUE_E5_CAMERA_PROBE=m .config
           grep -x CONFIG_VIDEO_RONGYUE_E5_SC201CS=m .config
+          grep -x CONFIG_VIDEO_RONGYUE_E5_GC5035=m .config
           grep -x CONFIG_VIDEO_UMS9621_DCAM=m .config
           make -j"$(nproc)" \
             drivers/media/i2c/rongyue-e5-camera-probe.ko \
             drivers/media/i2c/sc201cs-e5.ko \
+            drivers/media/i2c/gc5035-e5.ko \
             drivers/media/platform/sprd/ums9621-dcam.ko \
             drivers/media/v4l2-core/v4l2-cci.ko \
             drivers/media/common/videobuf2/videobuf2-dma-contig.ko
