@@ -1,0 +1,58 @@
+name: Build E5 camera test modules
+
+on:
+  push:
+    branches:
+      - codex/e5-camera-ci
+
+permissions:
+  contents: read
+
+jobs:
+  camera:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare the E5 kernel sources
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm bc bison flex libelf-dev libssl-dev
+          curl --fail --silent --show-error --retry 3 \
+            https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz | tar -xJ
+          for patch in userpatches/kernel/rongyue-e5/*.patch*; do
+            case "$patch" in
+              *.xz) xz -dc "$patch" | patch -d linux-7.4 -p1 -s ;;
+              *) patch -d linux-7.4 -p1 -s < "$patch" ;;
+            esac
+          done
+          cp userpatches/config/kernel/linux-rongyue-e5-edge.config linux-7.4/.config
+      - name: Build camera and media modules
+        working-directory: linux-7.4
+        env:
+          ARCH: arm64
+          LLVM: 1
+          LOCALVERSION: -edge-rongyue-e5
+          KBUILD_MODPOST_WARN: 1
+        run: |
+          scripts/config --disable LOCALVERSION_AUTO
+          make -j"$(nproc)" olddefconfig modules_prepare
+          grep -x CONFIG_VIDEO_RONGYUE_E5_CAMERA_PROBE=m .config
+          grep -x CONFIG_VIDEO_RONGYUE_E5_SC201CS=m .config
+          grep -x CONFIG_VIDEO_UMS9621_DCAM=m .config
+          make -j"$(nproc)" \
+            drivers/media/i2c/rongyue-e5-camera-probe.ko \
+            drivers/media/i2c/sc201cs-e5.ko \
+            drivers/media/platform/sprd/ums9621-dcam.ko \
+            drivers/media/v4l2-core/v4l2-cci.ko \
+            drivers/media/common/videobuf2/videobuf2-dma-contig.ko
+          make -s kernelrelease
+          mkdir ../camera-modules
+          find drivers/media -name '*.ko' -exec cp -t ../camera-modules {} +
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e5-camera-modules
+          path: camera-modules/
+          if-no-files-found: error
