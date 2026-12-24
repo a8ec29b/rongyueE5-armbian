@@ -1,6 +1,6 @@
 # 荣悦 E5 摄像头
 
-荣悦 E5 相机原型通过 UMS9621 的 CSI 和 DCAM 提供两个 V4L2 输入。本次实机读到前摄 C2599（`0x020e`）和后摄 SP5508（`0x5508`）。前摄模式为 1600×1200，后摄模式为 2592×1944，均输出 10 位 Bayer 原始帧，每像素占两个字节。ISP 调色和 JPEG 仍待移植。
+荣悦 E5 相机原型通过 UMS9621 的 CSI 和 DCAM 提供两个 V4L2 输入。本次实机读到前摄 C2599（`0x020e`）和后摄 SP5508（`0x5508`）。前摄模式为 1600×1200，后摄模式为 2592×1944，驱动以每像素两个字节的 10 位 Bayer 帧作为采集格式。两颗传感器的画面和 ISP、JPEG 功能仍待验证。
 
 Enceka 在 Android 上验证过前摄 1600×1200 和后摄 2592×1944 的 JPEG 拍照。该实现依赖 Android HAL 的私有 ioctl 和厂商缓冲区接口。Armbian 原型采用参考代码里的 CSI、DCAM 寄存器配置和开关时序，通过 Linux V4L2 输出原始帧。[Enceka 的相机修复](https://github.com/Enceka/kernel_sprd_ums9158/commit/e04e4e0354d4)
 
@@ -47,15 +47,27 @@ v4l2-ctl --list-devices
 用 `v4l2-ctl --list-devices` 找到 E5 相机设备。输入 0 为前摄，输入 1 为后摄。前摄每帧为 3,840,000 字节。
 
 ```sh
-v4l2-ctl -d /dev/video0 --set-input=0 --stream-mmap=2 --stream-skip=3 --stream-count=1 --stream-to=front.bg10
+v4l2-ctl -d /dev/video0 --set-input=0 --stream-mmap=2 --stream-skip=3 --stream-count=1 --stream-to=front.raw
 ```
 
 后摄每帧为 10,077,696 字节。全分辨率采集使用设备树的 64 MiB CMA 池，需要安装启用该池的完整内核包。可以开启测试图验证传输，随后将测试图关闭。SP5508 的测试图输出黑帧。
 
 ```sh
 v4l2-ctl -d /dev/video0 --set-input=1 --set-ctrl=test_pattern=1
-v4l2-ctl -d /dev/video0 --stream-mmap=2 --stream-skip=3 --stream-count=1 --stream-to=rear-test.ba10
+v4l2-ctl -d /dev/video0 --stream-mmap=2 --stream-skip=3 --stream-count=1 --stream-to=rear-test.raw
 v4l2-ctl -d /dev/video0 --set-ctrl=test_pattern=0
 ```
 
-实机已验证 CAMSYS 上电、两颗传感器的 I²C 芯片 ID，以及 DCAM 平台驱动创建 `/dev/video0`。RAW 采集仍在验证。
+## CSI 彩条诊断
+
+卸载采集模块后，在加载时传入 `csi_test_pattern=1`，使用 CSI 内部彩条检查 DCAM 和 DMA。
+
+```sh
+rmmod ums9621_dcam
+insmod ./ums9621-dcam.ko csi_test_pattern=1
+v4l2-ctl -d /dev/video0 --set-input=0 --stream-mmap=2 --stream-count=4 --stream-to=csi-bars.raw
+rmmod ums9621_dcam
+insmod ./ums9621-dcam.ko
+```
+
+实机已识别两颗传感器，并从 CSI 内部彩条连续采到四帧 1600×1200 RAW10。最后一帧为 3,840,000 字节，按 GRBG 排列可还原红、绿、蓝彩条。前摄 C2599 的内部帧计数会递增，CSI 尚未收到前摄帧。后摄全分辨率验证取决于带 CMA 的内核。
