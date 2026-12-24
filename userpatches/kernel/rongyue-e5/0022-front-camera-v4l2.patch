@@ -29,12 +29,68 @@ index e862f6a..a2c4acd 100644
  obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
  obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
  obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+diff --git a/drivers/media/i2c/rongyue-e5-camera-probe.c b/drivers/media/i2c/rongyue-e5-camera-probe.c
+index 209de54..4f8e87a 100644
+--- a/drivers/media/i2c/rongyue-e5-camera-probe.c
++++ b/drivers/media/i2c/rongyue-e5-camera-probe.c
+@@ -10,6 +10,8 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/regulator/consumer.h>
++#include <media/ums9621-camsys.h>
++
+ 
+ struct e5_camera_sensor {
+ 	const char *name;
+@@ -76,6 +78,7 @@ static int e5_camera_probe(struct i2c_client *client)
+ 	};
+ 	const int voltages[] = { 1800000, 2800000, 1200000 };
+ 	const int num_supplies = sensor->use_dvdd ? 3 : 2;
++	struct ums9621_camsys camsys;
+ 	struct gpio_desc *reset, *power_down;
+ 	struct clk *mclk, *gate, *parent;
+ 	int ret, i;
+@@ -101,6 +104,10 @@ static int e5_camera_probe(struct i2c_client *client)
+ 	if (IS_ERR(parent))
+ 		return dev_err_probe(dev, PTR_ERR(parent), "get 48 MHz parent\n");
+ 
++	ret = ums9621_camsys_get(dev, &camsys);
++	if (ret)
++		return dev_err_probe(dev, ret, "get camera bus clocks\n");
++
+ 	ret = devm_regulator_bulk_get(dev, num_supplies, supplies);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "get camera supplies\n");
+@@ -116,9 +123,13 @@ static int e5_camera_probe(struct i2c_client *client)
+ 					     supplies[i].supply);
+ 	}
+ 
++	ret = ums9621_camsys_enable(&camsys);
++	if (ret)
++		return dev_err_probe(dev, ret, "enable camera bus clocks\n");
++
+ 	ret = regulator_enable(supplies[0].consumer);
+ 	if (ret)
+-		return dev_err_probe(dev, ret, "enable sensor I/O supply\n");
++		goto disable_camsys;
+ 	fsleep(1000);
+ 
+ 	if (sensor->use_dvdd) {
+@@ -183,6 +194,8 @@ disable_core:
+ 		regulator_disable(supplies[2].consumer);
+ disable_io:
+ 	regulator_disable(supplies[0].consumer);
++disable_camsys:
++	ums9621_camsys_disable(&camsys);
+ 	if (ret && id == -1)
+ 		dev_err(dev, "camera power or clock setup failed: %d\n", ret);
+ 
 diff --git a/drivers/media/i2c/sc201cs-e5.c b/drivers/media/i2c/sc201cs-e5.c
 new file mode 100644
-index 0000000..1abc473
+index 0000000..91ba79d
 --- /dev/null
 +++ b/drivers/media/i2c/sc201cs-e5.c
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,439 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SmartSens SC201CS image sensor, as used in the Rongyue E5 front module.
@@ -49,6 +105,7 @@ index 0000000..1abc473
 +#include <linux/of.h>
 +#include <linux/pm_runtime.h>
 +#include <linux/regulator/consumer.h>
++#include <media/ums9621-camsys.h>
 +#include <media/v4l2-async.h>
 +#include <media/v4l2-cci.h>
 +#include <media/v4l2-device.h>
@@ -67,6 +124,7 @@ index 0000000..1abc473
 +	struct v4l2_subdev sd;
 +	struct media_pad pad;
 +	struct regmap *regmap;
++	struct ums9621_camsys camsys;
 +	struct clk *mclk, *gate, *parent;
 +	struct gpio_desc *reset, *power_down;
 +	struct regulator_bulk_data supplies[2];
@@ -159,9 +217,13 @@ index 0000000..1abc473
 +	struct sc201cs *sensor = container_of(sd, struct sc201cs, sd);
 +	int ret;
 +
-+	ret = regulator_enable(sensor->supplies[0].consumer);
++	ret = ums9621_camsys_enable(&sensor->camsys);
 +	if (ret)
 +		return ret;
++
++	ret = regulator_enable(sensor->supplies[0].consumer);
++	if (ret)
++		goto disable_camsys;
 +	fsleep(1000);
 +	ret = regulator_enable(sensor->supplies[1].consumer);
 +	if (ret)
@@ -193,6 +255,8 @@ index 0000000..1abc473
 +	regulator_disable(sensor->supplies[1].consumer);
 +disable_io:
 +	regulator_disable(sensor->supplies[0].consumer);
++disable_camsys:
++	ums9621_camsys_disable(&sensor->camsys);
 +	return ret;
 +}
 +
@@ -207,6 +271,7 @@ index 0000000..1abc473
 +	clk_disable_unprepare(sensor->mclk);
 +	regulator_disable(sensor->supplies[1].consumer);
 +	regulator_disable(sensor->supplies[0].consumer);
++	ums9621_camsys_disable(&sensor->camsys);
 +	return 0;
 +}
 +
@@ -364,6 +429,10 @@ index 0000000..1abc473
 +	if (IS_ERR(sensor->parent))
 +		return dev_err_probe(dev, PTR_ERR(sensor->parent), "get 48 MHz parent\n");
 +
++	ret = ums9621_camsys_get(dev, &sensor->camsys);
++	if (ret)
++		return dev_err_probe(dev, ret, "get camera bus clocks\n");
++
 +	sensor->supplies[0].supply = "vddio";
 +	sensor->supplies[1].supply = "vddcama";
 +	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(sensor->supplies), sensor->supplies);
@@ -512,10 +581,10 @@ index 0000000..6e4051f
 +obj-$(CONFIG_VIDEO_UMS9621_DCAM) += ums9621-dcam.o
 diff --git a/drivers/media/platform/sprd/ums9621-dcam.c b/drivers/media/platform/sprd/ums9621-dcam.c
 new file mode 100644
-index 0000000..95fc2d0
+index 0000000..169cd54
 --- /dev/null
 +++ b/drivers/media/platform/sprd/ums9621-dcam.c
-@@ -0,0 +1,758 @@
+@@ -0,0 +1,771 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * UMS9621 DCAM RAW capture with the Rongyue E5 stock device tree.
@@ -536,6 +605,7 @@ index 0000000..95fc2d0
 +#include <linux/pm_runtime.h>
 +#include <linux/regmap.h>
 +#include <linux/workqueue.h>
++#include <media/ums9621-camsys.h>
 +#include <media/v4l2-async.h>
 +#include <media/v4l2-device.h>
 +#include <media/v4l2-fh.h>
@@ -627,6 +697,7 @@ index 0000000..95fc2d0
 +	struct device *dev;
 +	void __iomem *base, *csi;
 +	struct regmap *ahb, *aon, *phy, *csi_switch;
++	struct ums9621_camsys camsys;
 +	struct clk_bulk_data clocks[9];
 +	struct clk_bulk_data parents[4];
 +	u32 reset_reg, reset_mask;
@@ -909,14 +980,18 @@ index 0000000..95fc2d0
 +	if (ret < 0)
 +		goto return_buffers;
 +
++	ret = ums9621_camsys_enable(&cam->camsys);
++	if (ret)
++		goto put_power;
++
 +	for (i = 0; i < ARRAY_SIZE(cam->parents); i++) {
 +		ret = clk_set_parent(cam->clocks[i].clk, cam->parents[i].clk);
 +		if (ret)
-+			goto put_power;
++			goto disable_camsys;
 +	}
 +	ret = clk_bulk_prepare_enable(ARRAY_SIZE(cam->clocks), cam->clocks);
 +	if (ret)
-+		goto put_power;
++		goto disable_camsys;
 +
 +	ret = ums9621_reset(cam);
 +	if (ret)
@@ -944,6 +1019,8 @@ index 0000000..95fc2d0
 +	ums9621_csi_stop(cam);
 +disable_clocks:
 +	clk_bulk_disable_unprepare(ARRAY_SIZE(cam->clocks), cam->clocks);
++disable_camsys:
++	ums9621_camsys_disable(&cam->camsys);
 +put_power:
 +	pm_runtime_put_sync_suspend(cam->dev);
 +return_buffers:
@@ -968,6 +1045,7 @@ index 0000000..95fc2d0
 +	ums9621_route(cam, false);
 +	ums9621_csi_stop(cam);
 +	clk_bulk_disable_unprepare(ARRAY_SIZE(cam->clocks), cam->clocks);
++	ums9621_camsys_disable(&cam->camsys);
 +	pm_runtime_put_sync_suspend(cam->dev);
 +}
 +
@@ -1141,6 +1219,10 @@ index 0000000..95fc2d0
 +	if (IS_ERR(cam->phy))
 +		return PTR_ERR(cam->phy);
 +
++	ret = ums9621_camsys_get(dev, &cam->camsys);
++	if (ret)
++		return ret;
++
 +	for (i = 0; i < ARRAY_SIZE(clock_ids); i++)
 +		cam->clocks[i].id = clock_ids[i];
 +	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(clock_ids), cam->clocks);
@@ -1274,3 +1356,77 @@ index 0000000..95fc2d0
 +
 +MODULE_DESCRIPTION("UMS9621 DCAM front camera RAW capture");
 +MODULE_LICENSE("GPL");
+diff --git a/include/media/ums9621-camsys.h b/include/media/ums9621-camsys.h
+new file mode 100644
+index 0000000..ad03d45
+--- /dev/null
++++ b/include/media/ums9621-camsys.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MEDIA_UMS9621_CAMSYS_H
++#define _MEDIA_UMS9621_CAMSYS_H
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/of.h>
++
++#define UMS9621_CAMSYS_SETUP_CLOCKS 4
++
++struct ums9621_camsys {
++	struct clk_bulk_data clocks[6];
++	struct clk *matrix_parent;
++};
++
++static inline int ums9621_camsys_get(struct device *dev,
++				      struct ums9621_camsys *camsys)
++{
++	static const char * const names[] = {
++		"clk_ckg_en", "sys_cfg_mtx_busmon_en", "sys_mst_busmon_en",
++		"clk_mm_mtx_data_en", "clk_mm_mtx_data", "clk_blk_cfg_en",
++	};
++	struct device_node *domain __free(device_node) =
++		of_parse_phandle(dev->of_node, "power-domains", 0);
++	unsigned int i;
++
++	if (!domain)
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		camsys->clocks[i].clk = devm_get_clk_from_child(dev, domain, names[i]);
++		if (IS_ERR(camsys->clocks[i].clk))
++			return PTR_ERR(camsys->clocks[i].clk);
++	}
++	camsys->matrix_parent =
++		devm_get_clk_from_child(dev, domain, "clk_mm_mtx_parent");
++	return PTR_ERR_OR_ZERO(camsys->matrix_parent);
++}
++
++static inline int ums9621_camsys_enable(struct ums9621_camsys *camsys)
++{
++	const unsigned int setup = UMS9621_CAMSYS_SETUP_CLOCKS;
++	int ret;
++
++	ret = clk_bulk_prepare_enable(setup, camsys->clocks);
++	if (ret)
++		return ret;
++
++	ret = clk_set_parent(camsys->clocks[setup].clk, camsys->matrix_parent);
++	if (!ret)
++		ret = clk_bulk_prepare_enable(ARRAY_SIZE(camsys->clocks) - setup,
++					      camsys->clocks + setup);
++	if (ret) {
++		clk_bulk_disable_unprepare(setup, camsys->clocks);
++		return ret;
++	}
++
++	fsleep(200);
++	return 0;
++}
++
++static inline void ums9621_camsys_disable(struct ums9621_camsys *camsys)
++{
++	clk_bulk_disable_unprepare(ARRAY_SIZE(camsys->clocks), camsys->clocks);
++}
++
++#endif
