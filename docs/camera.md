@@ -12,7 +12,7 @@ C2599 和 SP5508 使用本机原厂相机配置中的 24 MHz 传感器模式。S
 
 ## 加载驱动
 
-从包含摄像头补丁的内核包启动后，以 root 身份加载驱动。第一条命令适用于实机识别的 C2599 和 SP5508。采集命令使用 `v4l-utils` 包中的 `v4l2-ctl`。
+使用配套内核和 BSP 软件包时，开机自动加载实机识别的 C2599、SP5508 传感器和 DCAM 驱动。udev 为采集节点创建 `/dev/e5-camera`，`video` 组可访问。输入 1 为后摄，可用于信息屏的 eSIM 扫码。手动加载时以 root 执行以下命令，`v4l2-ctl` 由 `v4l-utils` 提供。
 
 ```sh
 modprobe rongyue-e5-slot-sensors

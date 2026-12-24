@@ -1,0 +1,1 @@
+SUBSYSTEM=="video4linux", ATTR{name}=="Rongyue E5 camera", GROUP="video", SYMLINK+="e5-camera"
