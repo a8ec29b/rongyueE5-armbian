@@ -1,0 +1,25 @@
+--- a/lib/functions/rootfs/rootfs-create.sh
++++ b/lib/functions/rootfs/rootfs-create.sh
+@@ -75,20 +75,8 @@
+ 			;;
+ 	esac
+ 
+-	# Obtain the latest debootstrap/mmdebstrap (which is just a shell script) from mister-muffin or Ubuntu's git
+-	declare debootstrap_bin="" debootstrap_version="" debootstrap_wanted_dir="" debootstrap_default_script=""
+-
+-	display_alert "Preparing mmdebstrap" "for ${DISTRIBUTION}'s ${RELEASE}" "info"
+-	declare debootstrap_name="mmdebstrap-debian-devel"
+-	#FIXME: branch should be a variable eventually
+-	GIT_FIXED_WORKDIR="${debootstrap_name}" \
+-		fetch_from_repo "https://gitlab.mister-muffin.de/josch/mmdebstrap" "${debootstrap_name}" "${mmdebstrap_branch}"
+-	debootstrap_wanted_dir="${SRC}/cache/sources/${debootstrap_name}"
+-	debootstrap_version="$(sed 's/^## \[\([^]]*\)\].*/\1/; q' "${debootstrap_wanted_dir}/CHANGELOG.md")"
+-	debootstrap_bin="${debootstrap_wanted_dir}/mmdebstrap"
+-
+-	run_host_command_logged chmod a+x "${debootstrap_bin}"
+-	display_alert "mmdebstrap version" "'${debootstrap_version}' for ${debootstrap_bin}" "info"
++	local debootstrap_bin=/usr/bin/mmdebstrap
++	display_alert "mmdebstrap version" "$("${debootstrap_bin}" --version)" "info"
+ 
+ 	display_alert "Installing base system with ${#AGGREGATED_PACKAGES_DEBOOTSTRAP[@]} packages" "Stage 1/1" "info"
+ 	cd "${SDCARD}" || exit_with_error "cray-cray about SDCARD" "${SDCARD}" # this will prevent error sh: 0: getcwd() failed

@@ -97,7 +97,13 @@ if [[ $target == packages ]]; then
     "$armbian/compile.sh" kernel "${opts[@]}"
     "$armbian/compile.sh" armbian-bsp-cli "${opts[@]}"
 else
-    "$armbian/compile.sh" build "${opts[@]}" COMPRESS_OUTPUTIMAGE=xz
+    mmdebstrap_version=$(/usr/bin/mmdebstrap --version)
+    (
+        patch="$root/config/armbian-system-mmdebstrap.patch"
+        git -C "$armbian" apply "$patch"
+        trap 'git -C "$armbian" apply -R "$patch"' EXIT
+        "$armbian/compile.sh" build "${opts[@]}" COMPRESS_OUTPUTIMAGE=xz
+    )
 fi
 
 shopt -s nullglob
@@ -124,6 +130,9 @@ Debian: $debian
 Package revision: $revision
 APT repository: $E5_APT_REPOSITORY
 EOF
+if [[ $target == image ]]; then
+    printf 'Rootfs bootstrap: %s\n' "$mmdebstrap_version" >> "$scratch/build-inputs.txt"
+fi
 tar -C "$root" -cJf "$output/e5-build-inputs.tar.xz" \
     LICENSE config tools userpatches vendor docs \
     -C "$scratch" final-kernel.config build-inputs.txt
