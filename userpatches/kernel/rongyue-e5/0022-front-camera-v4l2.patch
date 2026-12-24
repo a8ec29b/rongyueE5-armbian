@@ -30,29 +30,53 @@ index e862f6a..a2c4acd 100644
  obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
  obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
 diff --git a/drivers/media/i2c/rongyue-e5-camera-probe.c b/drivers/media/i2c/rongyue-e5-camera-probe.c
-index 209de54..e4d85e2 100644
+index 209de54..48e1087 100644
 --- a/drivers/media/i2c/rongyue-e5-camera-probe.c
 +++ b/drivers/media/i2c/rongyue-e5-camera-probe.c
-@@ -10,6 +10,8 @@
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Read the two primary sensor IDs using the vendor DT wiring and the
+- * power-up sequence from the Rongyue E5 camera configuration.
++ * Identify the sensors using the vendor DT wiring and the
++ * power-up sequences from the Rongyue E5 camera configuration.
+  */
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+@@ -10,38 +10,103 @@
  #include <linux/module.h>
  #include <linux/of.h>
  #include <linux/regulator/consumer.h>
 +#include <media/ums9621-camsys.h>
 +
++enum e5_camera_rail { E5_IOVDD, E5_AVDD, E5_DVDD, E5_RAIL_COUNT };
++
++struct e5_camera_rail_step {
++	enum e5_camera_rail rail;
++	unsigned int settle_us;
++};
  
  struct e5_camera_sensor {
  	const char *name;
-@@ -17,31 +19,49 @@ struct e5_camera_sensor {
++	u16 chip_id;
++	u16 id_reg;
+ 	u8 address;
  	u8 reg_width;
- 	u16 id_reg;
- 	u16 chip_id;
+-	u16 id_reg;
+-	u16 chip_id;
 -	bool use_dvdd;
 +	bool select_page;
++	struct e5_camera_rail_step rails[E5_RAIL_COUNT];
++	unsigned int num_rails;
++	int dvdd_uv;
++	bool initial_high;
++	bool reset_before_clock;
++	unsigned int pre_gpio_us;
++	unsigned int post_gpio_us;
 +};
 +
 +struct e5_camera_slot {
-+	const struct e5_camera_sensor candidates[2];
-+	bool rear;
++	struct e5_camera_sensor candidates[2];
  };
  
 -static const struct e5_camera_sensor gc5035 = {
@@ -62,12 +86,11 @@ index 209de54..e4d85e2 100644
 -	.id_reg = 0xf0,
 -	.chip_id = 0x5035,
 -	.use_dvdd = true,
-+static const struct e5_camera_slot rear_slot = {
-+	.candidates = {
-+		{ "GC5035", 0x3f, 1, 0xf0, 0x5035 },
-+		{ "SP5508", 0x3c, 1, 0x02, 0x5508, true },
-+	},
-+	.rear = true,
++struct e5_camera_probe {
++	struct regulator_bulk_data supplies[E5_RAIL_COUNT];
++	struct gpio_desc *reset;
++	struct gpio_desc *power_down;
++	struct clk_bulk_data clocks[2];
  };
  
 -static const struct e5_camera_sensor sc201mcs = {
@@ -76,10 +99,44 @@ index 209de54..e4d85e2 100644
 -	.reg_width = 2,
 -	.id_reg = 0x3107,
 -	.chip_id = 0xeb2c,
++static const struct e5_camera_slot rear_slot = {
++	.candidates = {
++		{
++			.name = "GC5035",
++			.chip_id = 0x5035, .id_reg = 0xf0,
++			.address = 0x3f, .reg_width = 1,
++			.rails = { { E5_IOVDD, 1000 }, { E5_DVDD, 1000 }, { E5_AVDD, 1000 } },
++			.num_rails = 3, .dvdd_uv = 1200000,
++			.pre_gpio_us = 10000, .post_gpio_us = 6000,
++		},
++		{
++			.name = "SP5508",
++			.chip_id = 0x5508, .id_reg = 0x02,
++			.address = 0x3c, .reg_width = 1, .select_page = true,
++			.rails = { { E5_IOVDD }, { E5_AVDD }, { E5_DVDD, 20000 } },
++			.num_rails = 3, .dvdd_uv = 1200000,
++			.initial_high = true, .post_gpio_us = 50000,
++		},
++	},
++};
++
 +static const struct e5_camera_slot front_slot = {
 +	.candidates = {
-+		{ "SC201MCS", 0x32, 2, 0x3107, 0xeb2c },
-+		{ "C2599", 0x36, 1, 0x00, 0x020e },
++		{
++			.name = "SC201MCS",
++			.chip_id = 0xeb2c, .id_reg = 0x3107,
++			.address = 0x32, .reg_width = 2,
++			.rails = { { E5_IOVDD, 1000 }, { E5_AVDD, 10000 } },
++			.num_rails = 2, .post_gpio_us = 5000,
++		},
++		{
++			.name = "C2599",
++			.chip_id = 0x020e, .id_reg = 0x0000,
++			.address = 0x36, .reg_width = 2,
++			.rails = { { E5_IOVDD, 10000 }, { E5_AVDD, 10000 }, { E5_DVDD, 10000 } },
++			.num_rails = 3, .dvdd_uv = 1800000,
++			.reset_before_clock = true, .post_gpio_us = 30000,
++		},
 +	},
  };
  
@@ -108,7 +165,7 @@ index 209de54..e4d85e2 100644
  	struct i2c_msg messages[] = {
  		{
  			.addr = sensor->address,
-@@ -50,17 +70,28 @@ static int e5_camera_read_id(struct i2c_client *client,
+@@ -50,148 +115,185 @@ static int e5_camera_read_id(struct i2c_client *client,
  		}, {
  			.addr = sensor->address,
  			.flags = I2C_M_RD,
@@ -144,89 +201,201 @@ index 209de54..e4d85e2 100644
  
  	return data[0] << 8 | data[1];
  }
-@@ -68,18 +99,22 @@ static int e5_camera_read_id(struct i2c_client *client,
- static int e5_camera_probe(struct i2c_client *client)
+ 
+-static int e5_camera_probe(struct i2c_client *client)
++static int e5_camera_set_voltage(struct regulator *supply, int uv)
  {
- 	struct device *dev = &client->dev;
+-	struct device *dev = &client->dev;
 -	const struct e5_camera_sensor *sensor = device_get_match_data(dev);
 -	struct regulator_bulk_data supplies[] = {
 -		{ .supply = "vddio" },
 -		{ .supply = "vddcama" },
 -		{ .supply = "vddcamd" },
 -	};
-+	const struct e5_camera_slot *slot = device_get_match_data(dev);
- 	const int voltages[] = { 1800000, 2800000, 1200000 };
+-	const int voltages[] = { 1800000, 2800000, 1200000 };
 -	const int num_supplies = sensor->use_dvdd ? 3 : 2;
-+	const int num_supplies = slot->rear ? 3 : 2;
-+	struct regulator_bulk_data *supplies;
-+	struct ums9621_camsys camsys;
- 	struct gpio_desc *reset, *power_down;
- 	struct clk *mclk, *gate, *parent;
- 	int ret, i;
+-	struct gpio_desc *reset, *power_down;
+-	struct clk *mclk, *gate, *parent;
+-	int ret, i;
 -	int id = -1;
-+
-+	supplies = devm_kcalloc(dev, num_supplies, sizeof(*supplies), GFP_KERNEL);
-+	if (!supplies)
-+		return -ENOMEM;
-+	supplies[0].supply = "vddio";
-+	supplies[1].supply = "vddcama";
-+	if (slot->rear)
-+		supplies[2].supply = "vddcamd";
+-
+-	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+-	if (IS_ERR(reset))
+-		return dev_err_probe(dev, PTR_ERR(reset), "get reset GPIO\n");
+-
+-	power_down = devm_gpiod_get(dev, "power-down", GPIOD_OUT_LOW);
+-	if (IS_ERR(power_down))
+-		return dev_err_probe(dev, PTR_ERR(power_down), "get power-down GPIO\n");
++	int tolerance = regulator_get_linear_step(supply) / 2;
  
- 	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
- 	if (IS_ERR(reset))
-@@ -101,6 +136,10 @@ static int e5_camera_probe(struct i2c_client *client)
- 	if (IS_ERR(parent))
- 		return dev_err_probe(dev, PTR_ERR(parent), "get 48 MHz parent\n");
+-	mclk = devm_clk_get(dev, "clk_src");
+-	if (IS_ERR(mclk))
+-		return dev_err_probe(dev, PTR_ERR(mclk), "get sensor clock\n");
++	return regulator_set_voltage(supply, uv - tolerance, uv + tolerance);
++}
  
-+	ret = ums9621_camsys_get(dev, &camsys);
-+	if (ret)
-+		return dev_err_probe(dev, ret, "get camera bus clocks\n");
-+
- 	ret = devm_regulator_bulk_get(dev, num_supplies, supplies);
- 	if (ret)
- 		return dev_err_probe(dev, ret, "get camera supplies\n");
-@@ -116,12 +155,16 @@ static int e5_camera_probe(struct i2c_client *client)
- 					     supplies[i].supply);
+-	gate = devm_clk_get(dev, "sensor_eb");
+-	if (IS_ERR(gate))
+-		return dev_err_probe(dev, PTR_ERR(gate), "get sensor clock gate\n");
++static int e5_camera_try_sensor(struct i2c_client *client,
++				const struct e5_camera_sensor *sensor,
++				struct e5_camera_probe *probe)
++{
++	struct device *dev = &client->dev;
++	unsigned int enabled = 0;
++	int ret;
+ 
+-	parent = devm_clk_get(dev, "clk_48m");
+-	if (IS_ERR(parent))
+-		return dev_err_probe(dev, PTR_ERR(parent), "get 48 MHz parent\n");
++	if (sensor->dvdd_uv) {
++		ret = e5_camera_set_voltage(probe->supplies[E5_DVDD].consumer, sensor->dvdd_uv);
++		if (ret)
++			return dev_err_probe(dev, ret, "set %s core voltage\n", sensor->name);
++	}
+ 
+-	ret = devm_regulator_bulk_get(dev, num_supplies, supplies);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "get camera supplies\n");
++	gpiod_set_value_cansleep(probe->reset, sensor->initial_high);
++	gpiod_set_value_cansleep(probe->power_down, sensor->initial_high);
+ 
+-	for (i = 0; i < num_supplies; i++) {
+-		int tolerance = regulator_get_linear_step(supplies[i].consumer) / 2;
++	for (; enabled < sensor->num_rails; enabled++) {
++		const struct e5_camera_rail_step *step = &sensor->rails[enabled];
+ 
+-		ret = regulator_set_voltage(supplies[i].consumer,
+-					    voltages[i] - tolerance,
+-					    voltages[i] + tolerance);
++		ret = regulator_enable(probe->supplies[step->rail].consumer);
+ 		if (ret)
+-			return dev_err_probe(dev, ret, "set %s voltage\n",
+-					     supplies[i].supply);
++			goto disable_rails;
++		if (step->settle_us)
++			fsleep(step->settle_us);
  	}
  
-+	ret = ums9621_camsys_enable(&camsys);
-+	if (ret)
-+		return dev_err_probe(dev, ret, "enable camera bus clocks\n");
-+
- 	ret = regulator_enable(supplies[0].consumer);
+-	ret = regulator_enable(supplies[0].consumer);
++	if (sensor->reset_before_clock) {
++		gpiod_set_value_cansleep(probe->reset, 1);
++		fsleep(20000);
++	}
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(probe->clocks), probe->clocks);
  	if (ret)
 -		return dev_err_probe(dev, ret, "enable sensor I/O supply\n");
-+		goto disable_camsys;
- 	fsleep(1000);
+-	fsleep(1000);
++		goto disable_rails;
  
 -	if (sensor->use_dvdd) {
-+	if (slot->rear) {
- 		ret = regulator_enable(supplies[2].consumer);
- 		if (ret)
- 			goto disable_io;
-@@ -131,7 +174,7 @@ static int e5_camera_probe(struct i2c_client *client)
- 	ret = regulator_enable(supplies[1].consumer);
- 	if (ret)
- 		goto disable_core;
--	fsleep(sensor->use_dvdd ? 1000 : 10000);
-+	fsleep(slot->rear ? 1000 : 10000);
- 
- 	ret = clk_set_parent(mclk, parent);
- 	if (ret)
-@@ -146,7 +189,7 @@ static int e5_camera_probe(struct i2c_client *client)
- 	if (ret)
- 		goto disable_mclk;
- 
--	if (sensor->use_dvdd) {
-+	if (slot->rear) {
- 		fsleep(10000);
- 		gpiod_set_value_cansleep(power_down, 1);
+-		ret = regulator_enable(supplies[2].consumer);
+-		if (ret)
+-			goto disable_io;
++	if (sensor->pre_gpio_us) {
++		fsleep(sensor->pre_gpio_us);
++		gpiod_set_value_cansleep(probe->power_down, 1);
  		fsleep(1000);
-@@ -155,20 +198,25 @@ static int e5_camera_probe(struct i2c_client *client)
- 		gpiod_set_value_cansleep(reset, 1);
- 		gpiod_set_value_cansleep(power_down, 1);
++		gpiod_set_value_cansleep(probe->reset, 1);
++	} else if (!sensor->reset_before_clock && !sensor->initial_high) {
++		gpiod_set_value_cansleep(probe->reset, 1);
++		gpiod_set_value_cansleep(probe->power_down, 1);
++	}
++	fsleep(sensor->post_gpio_us);
++	ret = e5_camera_read_id(client, sensor);
++
++	gpiod_set_value_cansleep(probe->reset, sensor->initial_high);
++	gpiod_set_value_cansleep(probe->power_down, sensor->initial_high);
++	clk_bulk_disable_unprepare(ARRAY_SIZE(probe->clocks), probe->clocks);
++disable_rails:
++	while (enabled) {
++		enum e5_camera_rail rail = sensor->rails[--enabled].rail;
++
++		regulator_disable(probe->supplies[rail].consumer);
  	}
++	fsleep(12000);
++	return ret;
++}
++
++static int e5_camera_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	const struct e5_camera_slot *slot = device_get_match_data(dev);
++	struct ums9621_camsys camsys;
++	struct e5_camera_probe *probe;
++	struct clk *parent;
++	unsigned int i;
++	int ret;
++
++	probe = devm_kzalloc(dev, sizeof(*probe), GFP_KERNEL);
++	if (!probe)
++		return -ENOMEM;
++	probe->supplies[E5_IOVDD].supply = "vddio";
++	probe->supplies[E5_AVDD].supply = "vddcama";
++	probe->supplies[E5_DVDD].supply = "vddcamd";
++	probe->clocks[0].id = "clk_src";
++	probe->clocks[1].id = "sensor_eb";
++
++	probe->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(probe->reset))
++		return dev_err_probe(dev, PTR_ERR(probe->reset), "get reset GPIO\n");
++
++	probe->power_down = devm_gpiod_get(dev, "power-down", GPIOD_OUT_LOW);
++	if (IS_ERR(probe->power_down))
++		return dev_err_probe(dev, PTR_ERR(probe->power_down), "get power-down GPIO\n");
++
++	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(probe->clocks), probe->clocks);
++	if (ret)
++		return dev_err_probe(dev, ret, "get sensor clocks\n");
++
++	parent = devm_clk_get(dev, "clk_48m");
++	if (IS_ERR(parent))
++		return dev_err_probe(dev, PTR_ERR(parent), "get 48 MHz parent\n");
+ 
+-	ret = regulator_enable(supplies[1].consumer);
++	ret = ums9621_camsys_get(dev, &camsys);
+ 	if (ret)
+-		goto disable_core;
+-	fsleep(sensor->use_dvdd ? 1000 : 10000);
++		return dev_err_probe(dev, ret, "get camera bus clocks\n");
++
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(probe->supplies), probe->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "get camera supplies\n");
+ 
+-	ret = clk_set_parent(mclk, parent);
++	ret = e5_camera_set_voltage(probe->supplies[E5_IOVDD].consumer, 1800000);
+ 	if (ret)
+-		goto disable_analog;
+-	ret = clk_set_rate(mclk, 24000000);
++		return dev_err_probe(dev, ret, "set sensor I/O voltage\n");
++	ret = e5_camera_set_voltage(probe->supplies[E5_AVDD].consumer, 2800000);
+ 	if (ret)
+-		goto disable_analog;
+-	ret = clk_prepare_enable(mclk);
++		return dev_err_probe(dev, ret, "set sensor analog voltage\n");
++
++	ret = ums9621_camsys_enable(&camsys);
+ 	if (ret)
+-		goto disable_analog;
+-	ret = clk_prepare_enable(gate);
++		return dev_err_probe(dev, ret, "enable camera bus clocks\n");
++	ret = clk_set_parent(probe->clocks[0].clk, parent);
++	if (!ret)
++		ret = clk_set_rate(probe->clocks[0].clk, 24000000);
+ 	if (ret)
+-		goto disable_mclk;
++		goto disable_camsys;
+ 
+-	if (sensor->use_dvdd) {
+-		fsleep(10000);
+-		gpiod_set_value_cansleep(power_down, 1);
+-		fsleep(1000);
+-		gpiod_set_value_cansleep(reset, 1);
+-	} else {
+-		gpiod_set_value_cansleep(reset, 1);
+-		gpiod_set_value_cansleep(power_down, 1);
+-	}
 -	fsleep(sensor->use_dvdd ? 6000 : 5000);
 -
 -	id = e5_camera_read_id(client, sensor);
@@ -241,13 +410,26 @@ index 209de54..e4d85e2 100644
 -		dev_err(dev, "unexpected %s ID %#06x, expected %#06x\n",
 -			sensor->name, id, sensor->chip_id);
 -		ret = -ENODEV;
-+	fsleep(slot->rear ? 6000 : 5000);
-+
+-	}
 +	ret = -ENODEV;
 +	for (i = 0; i < ARRAY_SIZE(slot->candidates); i++) {
 +		const struct e5_camera_sensor *sensor = &slot->candidates[i];
-+		int id = e5_camera_read_id(client, sensor);
-+
++		int id = e5_camera_try_sensor(client, sensor, probe);
+ 
+-	gpiod_set_value_cansleep(power_down, 0);
+-	gpiod_set_value_cansleep(reset, 0);
+-	clk_disable_unprepare(gate);
+-disable_mclk:
+-	clk_disable_unprepare(mclk);
+-disable_analog:
+-	regulator_disable(supplies[1].consumer);
+-disable_core:
+-	if (sensor->use_dvdd)
+-		regulator_disable(supplies[2].consumer);
+-disable_io:
+-	regulator_disable(supplies[0].consumer);
+-	if (ret && id == -1)
+-		dev_err(dev, "camera power or clock setup failed: %d\n", ret);
 +		if (id == sensor->chip_id) {
 +			dev_info(dev, "%s detected at I2C address %#04x, chip ID %#06x\n",
 +				 sensor->name, sensor->address, id);
@@ -255,28 +437,15 @@ index 209de54..e4d85e2 100644
 +			break;
 +		}
 +		if (id < 0)
-+			dev_info(dev, "%s at %#04x returned I2C error %d\n",
++			dev_info(dev, "%s at %#04x returned error %d\n",
 +				 sensor->name, sensor->address, id);
 +		else
 +			dev_info(dev, "%s at %#04x returned ID %#06x, expected %#06x\n",
 +				 sensor->name, sensor->address, id, sensor->chip_id);
- 	}
++	}
  
- 	gpiod_set_value_cansleep(power_down, 0);
-@@ -179,19 +227,19 @@ disable_mclk:
- disable_analog:
- 	regulator_disable(supplies[1].consumer);
- disable_core:
--	if (sensor->use_dvdd)
-+	if (slot->rear)
- 		regulator_disable(supplies[2].consumer);
- disable_io:
- 	regulator_disable(supplies[0].consumer);
--	if (ret && id == -1)
--		dev_err(dev, "camera power or clock setup failed: %d\n", ret);
 +disable_camsys:
 +	ums9621_camsys_disable(&camsys);
- 
  	return ret;
  }
  
