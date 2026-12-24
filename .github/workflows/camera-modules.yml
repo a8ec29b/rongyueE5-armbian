@@ -37,7 +37,7 @@ jobs:
               *) patch -d linux-7.4 -p1 -s < "$patch" ;;
             esac
           done
-          cp userpatches/config/kernel/linux-rongyue-e5-edge.config linux-7.4/.config
+          xz -dc .github/workflows/e5-cma-test.config.xz > linux-7.4/.config
       - name: Build camera and media modules
         working-directory: linux-7.4
         env:
@@ -46,8 +46,8 @@ jobs:
           LOCALVERSION: -edge-rongyue-e5
           KBUILD_MODPOST_WARN: 1
         run: |
-          scripts/config --disable LOCALVERSION_AUTO --disable CMA --disable DMA_CMA
           make olddefconfig
+          grep -x CONFIG_DMA_CMA=y .config
           make -j"$(nproc)" modules_prepare
           grep -x CONFIG_VIDEO_RONGYUE_E5_CAMERA_PROBE=m .config
           grep -x CONFIG_VIDEO_RONGYUE_E5_SC201CS=m .config

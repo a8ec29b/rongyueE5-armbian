@@ -759,13 +759,16 @@ index d1f969e..dfd4f73 100644
  		goto disable_supplies;
  	ret = clk_prepare_enable(sensor->mclk);
 diff --git a/drivers/media/platform/sprd/ums9621-dcam.c b/drivers/media/platform/sprd/ums9621-dcam.c
-index af2df15..a9ad527 100644
+index af2df15..d9f4f4c 100644
 --- a/drivers/media/platform/sprd/ums9621-dcam.c
 +++ b/drivers/media/platform/sprd/ums9621-dcam.c
-@@ -32,6 +32,14 @@
+@@ -32,9 +32,14 @@
  #define CSI_PHY_POWER		0x08
  #define CSI_PHY_RESET		0x0c
  #define CSI_RESET		0x10
+-#define CSI_PHY_STATE		0x18
+-#define CSI_ERR0		0x20
+-#define CSI_ERR1		0x24
 +#define CSI_IPG_MODE		0x14
 +#define CSI_IPG_ENABLE		BIT(0)
 +#define CSI_IPG_RAW10_RED	0x50
@@ -774,10 +777,10 @@ index af2df15..a9ad527 100644
 +#define CSI_IPG_RAW10_PATTERN	0x5c
 +#define CSI_IPG_BLANKING	0x6c
 +#define CSI_IPG_SIZE_HIGH	0x90
- #define CSI_PHY_STATE		0x18
- #define CSI_ERR0		0x20
- #define CSI_ERR1		0x24
-@@ -43,7 +51,7 @@
+ #define CSI_MASK0		0x28
+ #define CSI_MASK1		0x2c
+ #define CSI_TEST_MASTER		0x48
+@@ -43,7 +48,7 @@
  #define CSI_TEST_SLAVE		0xa0
  
  #define CAM_AHB_ENABLE		0x0c
@@ -786,28 +789,25 @@ index af2df15..a9ad527 100644
  #define AON_CPHY_CLOCK		0x13c
  #define AON_CPHY_CLOCK_ENABLE	BIT(15)
  #define AON_PHY_APB_ENABLE	0x0c
-@@ -72,7 +80,9 @@
+@@ -72,7 +77,8 @@
  #define DCAM1_SWITCH		4
  
  #define DCAM_CONTROL		0x02c
 -#define DCAM_COPY_REGISTERS	0x1555
-+#define DCAM_PATH_OVERFLOW	0x060
 +#define DCAM_FORCE_COPY		0x1555
 +#define DCAM_AUTO_COPY		0x2aaa
  #define DCAM_INT0_ENABLE	0x034
  #define DCAM_INT0_CLEAR		0x038
  #define DCAM_INT0_RAW		0x03c
-@@ -80,48 +90,83 @@
+@@ -80,6 +86,7 @@
  #define DCAM_INT1_CLEAR		0x048
  #define DCAM_PATH_BUSY		0x064
  #define DCAM_PATH_STOP		0x068
 +#define DCAM_BUF_CTRL		0x080
  #define DCAM_SRAM_CTRL		0x06c
  #define DCAM_PATH_SEL		0x090
-+#define DCAM_CAP_RAW_SIZE	0x44c
  #define DCAM_MIPI_CFG		0x410
- #define DCAM_MIPI_START		0x414
- #define DCAM_MIPI_END		0x418
+@@ -88,40 +95,71 @@
  #define DCAM_IMAGE_CONTROL	0x41c
  #define DCAM_MIPI_CFG2		0x43c
  #define DCAM_RAW_EXPAND		0x1010
@@ -815,7 +815,6 @@ index af2df15..a9ad527 100644
 -#define DCAM_RAW_CROP		0x2210
  #define DCAM_RAW_WIDTH_CTRL	0x2310
  #define DCAM_RAW_CFG		0x5810
-+#define DCAM_RAW_STATUS		0x5800
  #define DCAM_RAW_SIZE		0x5814
 +#define DCAM_RAW_CROP_START	0x5818
 +#define DCAM_RAW_CROP_SIZE	0x581c
@@ -840,7 +839,6 @@ index af2df15..a9ad527 100644
  #define DCAM_RAW10_DATA_TYPE	0x2b
 +
 +#define DCAM_AXI_CTRL		0x010
-+#define DCAM_AXI_STATUS		0x014
 +#define DCAM_AXI_WRITE_STOP	GENMASK(24, 23)
 +#define DCAM_AXI_QOS_MASK	0xf030ffff
 +#define DCAM_AXI_QOS_DEFAULT	0xf0006261
@@ -888,7 +886,7 @@ index af2df15..a9ad527 100644
  };
  
  static const struct ums9621_input_mode ums9621_modes[UMS9621_NUM_INPUTS] = {
-@@ -130,22 +175,16 @@ static const struct ums9621_input_mode ums9621_modes[UMS9621_NUM_INPUTS] = {
+@@ -130,22 +168,16 @@ static const struct ums9621_input_mode ums9621_modes[UMS9621_NUM_INPUTS] = {
  		.compatible = "sprd,sensor-sub",
  		.width = 1600,
  		.height = 1200,
@@ -911,7 +909,7 @@ index af2df15..a9ad527 100644
  	},
  };
  
-@@ -161,17 +200,19 @@ struct ums9621_buffer {
+@@ -161,17 +193,19 @@ struct ums9621_buffer {
  
  struct ums9621_dcam {
  	struct device *dev;
@@ -932,7 +930,7 @@ index af2df15..a9ad527 100644
  	enum ums9621_input_id input;
  	struct vb2_queue queue;
  	struct mutex lock;
-@@ -179,17 +220,36 @@ struct ums9621_dcam {
+@@ -179,17 +213,36 @@ struct ums9621_dcam {
  	struct list_head pending;
  	struct work_struct work;
  	bool running;
@@ -973,7 +971,7 @@ index af2df15..a9ad527 100644
  }
  
  static void ums9621_update(void __iomem *address, u32 mask, u32 value)
-@@ -300,14 +360,14 @@ static int ums9621_csi_start(struct ums9621_dcam *cam)
+@@ -300,14 +353,14 @@ static int ums9621_csi_start(struct ums9621_dcam *cam)
  		regmap_clear_bits(cam->phy, PHY_SLAVE_TEST, PHY_SLAVE_TEST_CLEAR);
  		regmap_set_bits(cam->phy, PHY_SLAVE_CTRL, PHY_SLAVE_LANE_ENABLE);
  		regmap_set_bits(cam->phy, PHY_SLAVE_DEBUG, PHY_SLAVE_DEBUG_ENABLE);
@@ -990,7 +988,7 @@ index af2df15..a9ad527 100644
  	}
  	writel(0x1ffffff, cam->csi + CSI_MASK0);
  	writel(0xffffff, cam->csi + CSI_MASK1);
-@@ -319,6 +379,31 @@ restore_clocks:
+@@ -319,6 +372,31 @@ restore_clocks:
  	return ret;
  }
  
@@ -1022,7 +1020,7 @@ index af2df15..a9ad527 100644
  static int ums9621_route(struct ums9621_dcam *cam, bool connect)
  {
  	const struct ums9621_input_mode *mode = &ums9621_modes[cam->input];
-@@ -349,17 +434,48 @@ static int ums9621_route(struct ums9621_dcam *cam, bool connect)
+@@ -349,16 +427,48 @@ static int ums9621_route(struct ums9621_dcam *cam, bool connect)
  					1000, 100000);
  }
  
@@ -1073,12 +1071,12 @@ index af2df15..a9ad527 100644
  	void __iomem *base = cam->base;
 -	u32 status, busy;
 -	int ret, stop_ret;
- 
++
 +	mipi |= DCAM_MIPI_CONTINUOUS;
+ 
  	writel(0, base + DCAM_INT0_ENABLE);
  	writel(0, base + DCAM_INT1_ENABLE);
- 	writel(U32_MAX, base + DCAM_INT0_CLEAR);
-@@ -367,71 +483,112 @@ static int ums9621_capture(struct ums9621_dcam *cam, dma_addr_t dma)
+@@ -367,71 +477,113 @@ static int ums9621_capture(struct ums9621_dcam *cam, dma_addr_t dma)
  
  	writel(0, base + DCAM_SRAM_CTRL);
  	writel(mipi, base + DCAM_MIPI_CFG);
@@ -1172,7 +1170,7 @@ index af2df15..a9ad527 100644
 +			return;
 +		writel(status & events, base + DCAM_INT0_CLEAR);
 +
-+		/* A second SOF without completion loses the buffer state. */
++		/* A second SOF without completion loses track of the DMA target. */
 +		if (ret || (status & DCAM_INT_CAPTURE_ERROR) ||
 +		    ((status & DCAM_INT_CAP_SOF) && !(status & DCAM_INT_RAW_DONE) &&
 +		     cam->next_armed)) {
@@ -1203,6 +1201,7 @@ index af2df15..a9ad527 100644
 +			cam->next_armed = false;
 +		}
 +
++		/* At SOF, stage a DMA address for the following frame. */
 +		if (status & DCAM_INT_CAP_SOF) {
 +			spin_lock_irqsave(&cam->queue_lock, flags);
 +			cam->next = list_first_entry_or_null(&cam->pending,
@@ -1228,7 +1227,7 @@ index af2df15..a9ad527 100644
  	}
  }
  
-@@ -451,7 +608,7 @@ static int ums9621_queue_setup(struct vb2_queue *q, unsigned int *buffers,
+@@ -451,7 +603,7 @@ static int ums9621_queue_setup(struct vb2_queue *q, unsigned int *buffers,
  			       struct device *alloc_devs[])
  {
  	struct ums9621_dcam *cam = vb2_get_drv_priv(q);
@@ -1237,7 +1236,7 @@ index af2df15..a9ad527 100644
  
  	if (*planes)
  		return *planes == 1 && sizes[0] >= size ? 0 : -EINVAL;
-@@ -464,7 +621,7 @@ static int ums9621_queue_setup(struct vb2_queue *q, unsigned int *buffers,
+@@ -464,7 +616,7 @@ static int ums9621_queue_setup(struct vb2_queue *q, unsigned int *buffers,
  static int ums9621_buffer_prepare(struct vb2_buffer *vb)
  {
  	struct ums9621_dcam *cam = vb2_get_drv_priv(vb->vb2_queue);
@@ -1246,7 +1245,7 @@ index af2df15..a9ad527 100644
  
  	if (vb2_plane_size(vb, 0) < size)
  		return -EINVAL;
-@@ -482,15 +639,12 @@ static void ums9621_buffer_queue(struct vb2_buffer *vb)
+@@ -482,15 +634,12 @@ static void ums9621_buffer_queue(struct vb2_buffer *vb)
  
  	spin_lock_irqsave(&cam->queue_lock, flags);
  	list_add_tail(&buffer->list, &cam->pending);
@@ -1262,7 +1261,7 @@ index af2df15..a9ad527 100644
  	unsigned int i;
  	int ret;
  
-@@ -499,9 +653,15 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -499,9 +648,15 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
  		goto return_buffers;
  	}
  
@@ -1279,7 +1278,7 @@ index af2df15..a9ad527 100644
  
  	ret = ums9621_camsys_enable(&cam->camsys);
  	if (ret)
-@@ -519,6 +679,10 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -519,6 +674,10 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
  	ret = ums9621_reset(cam);
  	if (ret)
  		goto disable_clocks;
@@ -1290,7 +1289,7 @@ index af2df15..a9ad527 100644
  	ret = ums9621_csi_start(cam);
  	if (ret)
  		goto disable_clocks;
-@@ -526,17 +690,34 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -526,17 +685,34 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
  	if (ret)
  		goto disconnect;
  
@@ -1332,7 +1331,7 @@ index af2df15..a9ad527 100644
  disconnect:
  	ums9621_route(cam, false);
  	ums9621_csi_stop(cam);
-@@ -546,6 +727,8 @@ disable_camsys:
+@@ -546,6 +722,8 @@ disable_camsys:
  	ums9621_camsys_disable(&cam->camsys);
  put_power:
  	pm_runtime_put_sync_suspend(cam->dev);
@@ -1341,7 +1340,7 @@ index af2df15..a9ad527 100644
  return_buffers:
  	ums9621_return_buffers(cam, VB2_BUF_STATE_QUEUED);
  	return dev_err_probe(cam->dev, ret, "start camera stream\n");
-@@ -553,18 +736,26 @@ return_buffers:
+@@ -553,18 +731,26 @@ return_buffers:
  
  static void ums9621_stop_capture(struct ums9621_dcam *cam)
  {
@@ -1378,7 +1377,7 @@ index af2df15..a9ad527 100644
  	ums9621_route(cam, false);
  	ums9621_csi_stop(cam);
  	clk_bulk_disable_unprepare(ARRAY_SIZE(cam->clocks), cam->clocks);
-@@ -628,6 +819,8 @@ static int ums9621_set_input(struct file *file, void *priv, unsigned int input)
+@@ -628,6 +814,8 @@ static int ums9621_set_input(struct file *file, void *priv, unsigned int input)
  	if (vb2_is_busy(&cam->queue))
  		return -EBUSY;
  
@@ -1387,7 +1386,7 @@ index af2df15..a9ad527 100644
  	cam->input = input;
  	return 0;
  }
-@@ -639,25 +832,63 @@ static int ums9621_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *
+@@ -639,25 +827,63 @@ static int ums9621_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *
  	if (fmt->index)
  		return -EINVAL;
  
@@ -1460,7 +1459,7 @@ index af2df15..a9ad527 100644
  	return 0;
  }
  
-@@ -668,6 +899,7 @@ static int ums9621_set_fmt(struct file *file, void *priv, struct v4l2_format *fm
+@@ -668,6 +894,7 @@ static int ums9621_set_fmt(struct file *file, void *priv, struct v4l2_format *fm
  	if (vb2_is_busy(&cam->queue))
  		return -EBUSY;
  
@@ -1468,7 +1467,7 @@ index af2df15..a9ad527 100644
  	return ums9621_get_fmt(file, priv, fmt);
  }
  
-@@ -721,9 +953,10 @@ static const struct v4l2_ioctl_ops ums9621_ioctl_ops = {
+@@ -721,9 +948,10 @@ static const struct v4l2_ioctl_ops ums9621_ioctl_ops = {
  	.vidioc_g_ext_ctrls = ums9621_get_controls,
  	.vidioc_try_ext_ctrls = ums9621_try_controls,
  	.vidioc_s_ext_ctrls = ums9621_set_controls,
@@ -1480,7 +1479,7 @@ index af2df15..a9ad527 100644
  	.vidioc_s_fmt_vid_cap = ums9621_set_fmt,
  	.vidioc_reqbufs = vb2_ioctl_reqbufs,
  	.vidioc_querybuf = vb2_ioctl_querybuf,
-@@ -750,17 +983,22 @@ static int ums9621_sensor_bound(struct v4l2_async_notifier *notifier,
+@@ -750,17 +978,22 @@ static int ums9621_sensor_bound(struct v4l2_async_notifier *notifier,
  	struct ums9621_connection *connection = container_of(asc, struct ums9621_connection, asc);
  	const struct ums9621_input_mode *mode = &ums9621_modes[connection->input];
  	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
@@ -1504,7 +1503,7 @@ index af2df15..a9ad527 100644
  	mutex_unlock(&cam->lock);
  	return 0;
  }
-@@ -811,6 +1049,9 @@ static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *
+@@ -811,6 +1044,9 @@ static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *
  	cam->base = devm_platform_ioremap_resource_byname(pdev, "dcam1_reg");
  	if (IS_ERR(cam->base))
  		return PTR_ERR(cam->base);
@@ -1514,7 +1513,7 @@ index af2df15..a9ad527 100644
  	ret = of_address_to_resource(csi_node, 0, &res);
  	if (ret)
  		return ret;
-@@ -859,6 +1100,10 @@ static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *
+@@ -859,6 +1095,10 @@ static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *
  	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(parent_ids), cam->parents);
  	if (ret)
  		return ret;
@@ -1525,7 +1524,7 @@ index af2df15..a9ad527 100644
  	i = ARRAY_SIZE(clock_ids);
  	cam->clocks[i].clk =
  		devm_get_clk_from_child(dev, csi_node, "clk_csi_eb");
-@@ -922,6 +1167,7 @@ static int ums9621_probe(struct platform_device *pdev)
+@@ -922,6 +1162,7 @@ static int ums9621_probe(struct platform_device *pdev)
  	mutex_init(&cam->lock);
  	spin_lock_init(&cam->queue_lock);
  	INIT_LIST_HEAD(&cam->pending);
