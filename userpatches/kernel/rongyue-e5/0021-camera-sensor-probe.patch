@@ -1,0 +1,244 @@
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 11c3025..22ea354 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -35,6 +35,13 @@ menuconfig VIDEO_CAMERA_SENSOR
+ 
+ if VIDEO_CAMERA_SENSOR
+ 
++config VIDEO_RONGYUE_E5_CAMERA_PROBE
++	tristate "Rongyue E5 camera sensor identification"
++	depends on ARCH_SPRD && I2C && SPRD_CAMSYS_PD
++	help
++	  Read the rear and front camera sensor IDs over I2C on the Rongyue E5.
++	  Build as a module and load it manually when identifying the sensors.
++
+ config VIDEO_APTINA_PLL
+ 	tristate
+ 
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 59e31af..e862f6a 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -132,6 +132,7 @@ obj-$(CONFIG_VIDEO_OV9734) += ov9734.o
+ obj-$(CONFIG_VIDEO_RDACM20) += rdacm20.o
+ obj-$(CONFIG_VIDEO_RDACM21) += rdacm21.o
+ obj-$(CONFIG_VIDEO_RJ54N1) += rj54n1cb0c.o
++obj-$(CONFIG_VIDEO_RONGYUE_E5_CAMERA_PROBE) += rongyue-e5-camera-probe.o
+ obj-$(CONFIG_VIDEO_S5C73M3) += s5c73m3/
+ obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+diff --git a/drivers/media/i2c/rongyue-e5-camera-probe.c b/drivers/media/i2c/rongyue-e5-camera-probe.c
+new file mode 100644
+index 0000000..209de54
+--- /dev/null
++++ b/drivers/media/i2c/rongyue-e5-camera-probe.c
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read the two primary sensor IDs using the vendor DT wiring and the
++ * power-up sequence from the Rongyue E5 camera configuration.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++struct e5_camera_sensor {
++	const char *name;
++	u8 address;
++	u8 reg_width;
++	u16 id_reg;
++	u16 chip_id;
++	bool use_dvdd;
++};
++
++static const struct e5_camera_sensor gc5035 = {
++	.name = "GC5035",
++	.address = 0x3f,
++	.reg_width = 1,
++	.id_reg = 0xf0,
++	.chip_id = 0x5035,
++	.use_dvdd = true,
++};
++
++static const struct e5_camera_sensor sc201mcs = {
++	.name = "SC201MCS",
++	.address = 0x32,
++	.reg_width = 2,
++	.id_reg = 0x3107,
++	.chip_id = 0xeb2c,
++};
++
++static int e5_camera_read_id(struct i2c_client *client,
++			     const struct e5_camera_sensor *sensor)
++{
++	u8 reg[] = { sensor->id_reg >> 8, sensor->id_reg & 0xff };
++	u8 data[2];
++	struct i2c_msg messages[] = {
++		{
++			.addr = sensor->address,
++			.len = sensor->reg_width,
++			.buf = reg + sizeof(reg) - sensor->reg_width,
++		}, {
++			.addr = sensor->address,
++			.flags = I2C_M_RD,
++			.len = sizeof(data),
++			.buf = data,
++		},
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, messages, ARRAY_SIZE(messages));
++	if (ret < 0)
++		return ret;
++	if (ret != ARRAY_SIZE(messages))
++		return -EIO;
++
++	return data[0] << 8 | data[1];
++}
++
++static int e5_camera_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	const struct e5_camera_sensor *sensor = device_get_match_data(dev);
++	struct regulator_bulk_data supplies[] = {
++		{ .supply = "vddio" },
++		{ .supply = "vddcama" },
++		{ .supply = "vddcamd" },
++	};
++	const int voltages[] = { 1800000, 2800000, 1200000 };
++	const int num_supplies = sensor->use_dvdd ? 3 : 2;
++	struct gpio_desc *reset, *power_down;
++	struct clk *mclk, *gate, *parent;
++	int ret, i;
++	int id = -1;
++
++	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset), "get reset GPIO\n");
++
++	power_down = devm_gpiod_get(dev, "power-down", GPIOD_OUT_LOW);
++	if (IS_ERR(power_down))
++		return dev_err_probe(dev, PTR_ERR(power_down), "get power-down GPIO\n");
++
++	mclk = devm_clk_get(dev, "clk_src");
++	if (IS_ERR(mclk))
++		return dev_err_probe(dev, PTR_ERR(mclk), "get sensor clock\n");
++
++	gate = devm_clk_get(dev, "sensor_eb");
++	if (IS_ERR(gate))
++		return dev_err_probe(dev, PTR_ERR(gate), "get sensor clock gate\n");
++
++	parent = devm_clk_get(dev, "clk_48m");
++	if (IS_ERR(parent))
++		return dev_err_probe(dev, PTR_ERR(parent), "get 48 MHz parent\n");
++
++	ret = devm_regulator_bulk_get(dev, num_supplies, supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "get camera supplies\n");
++
++	for (i = 0; i < num_supplies; i++) {
++		int tolerance = regulator_get_linear_step(supplies[i].consumer) / 2;
++
++		ret = regulator_set_voltage(supplies[i].consumer,
++					    voltages[i] - tolerance,
++					    voltages[i] + tolerance);
++		if (ret)
++			return dev_err_probe(dev, ret, "set %s voltage\n",
++					     supplies[i].supply);
++	}
++
++	ret = regulator_enable(supplies[0].consumer);
++	if (ret)
++		return dev_err_probe(dev, ret, "enable sensor I/O supply\n");
++	fsleep(1000);
++
++	if (sensor->use_dvdd) {
++		ret = regulator_enable(supplies[2].consumer);
++		if (ret)
++			goto disable_io;
++		fsleep(1000);
++	}
++
++	ret = regulator_enable(supplies[1].consumer);
++	if (ret)
++		goto disable_core;
++	fsleep(sensor->use_dvdd ? 1000 : 10000);
++
++	ret = clk_set_parent(mclk, parent);
++	if (ret)
++		goto disable_analog;
++	ret = clk_set_rate(mclk, 24000000);
++	if (ret)
++		goto disable_analog;
++	ret = clk_prepare_enable(mclk);
++	if (ret)
++		goto disable_analog;
++	ret = clk_prepare_enable(gate);
++	if (ret)
++		goto disable_mclk;
++
++	if (sensor->use_dvdd) {
++		fsleep(10000);
++		gpiod_set_value_cansleep(power_down, 1);
++		fsleep(1000);
++		gpiod_set_value_cansleep(reset, 1);
++	} else {
++		gpiod_set_value_cansleep(reset, 1);
++		gpiod_set_value_cansleep(power_down, 1);
++	}
++	fsleep(sensor->use_dvdd ? 6000 : 5000);
++
++	id = e5_camera_read_id(client, sensor);
++	if (id == sensor->chip_id) {
++		dev_info(dev, "%s detected at I2C address %#04x, chip ID %#06x\n",
++			 sensor->name, sensor->address, id);
++		ret = 0;
++	} else if (id < 0) {
++		ret = dev_err_probe(dev, id, "read %s ID at I2C address %#04x\n",
++				    sensor->name, sensor->address);
++	} else {
++		dev_err(dev, "unexpected %s ID %#06x, expected %#06x\n",
++			sensor->name, id, sensor->chip_id);
++		ret = -ENODEV;
++	}
++
++	gpiod_set_value_cansleep(power_down, 0);
++	gpiod_set_value_cansleep(reset, 0);
++	clk_disable_unprepare(gate);
++disable_mclk:
++	clk_disable_unprepare(mclk);
++disable_analog:
++	regulator_disable(supplies[1].consumer);
++disable_core:
++	if (sensor->use_dvdd)
++		regulator_disable(supplies[2].consumer);
++disable_io:
++	regulator_disable(supplies[0].consumer);
++	if (ret && id == -1)
++		dev_err(dev, "camera power or clock setup failed: %d\n", ret);
++
++	return ret;
++}
++
++static const struct of_device_id e5_camera_of_match[] = {
++	{ .compatible = "sprd,sensor-main", .data = &gc5035 },
++	{ .compatible = "sprd,sensor-sub", .data = &sc201mcs },
++	{ }
++};
++
++static struct i2c_driver e5_camera_driver = {
++	.driver = {
++		.name = "rongyue-e5-camera-probe",
++		.of_match_table = e5_camera_of_match,
++	},
++	.probe = e5_camera_probe,
++};
++module_i2c_driver(e5_camera_driver);
++
++MODULE_DESCRIPTION("Rongyue E5 camera sensor ID probe");
++MODULE_LICENSE("GPL");
