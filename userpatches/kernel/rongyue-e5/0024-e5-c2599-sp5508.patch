@@ -736,7 +736,7 @@ index 0000000..7f990bf
 +MODULE_DESCRIPTION("Rongyue E5 C2599 and SP5508 image sensors");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/media/platform/sprd/ums9621-dcam.c b/drivers/media/platform/sprd/ums9621-dcam.c
-index af2df15..eecae57 100644
+index af2df15..769a7f6 100644
 --- a/drivers/media/platform/sprd/ums9621-dcam.c
 +++ b/drivers/media/platform/sprd/ums9621-dcam.c
 @@ -32,6 +32,14 @@
@@ -771,7 +771,7 @@ index af2df15..eecae57 100644
  #define DCAM_COPY_REGISTERS	0x1555
  #define DCAM_INT0_ENABLE	0x034
  #define DCAM_INT0_CLEAR		0x038
-@@ -80,48 +89,72 @@
+@@ -80,48 +89,80 @@
  #define DCAM_INT1_CLEAR		0x048
  #define DCAM_PATH_BUSY		0x064
  #define DCAM_PATH_STOP		0x068
@@ -791,7 +791,10 @@ index af2df15..eecae57 100644
  #define DCAM_RAW_CFG		0x5810
 +#define DCAM_RAW_STATUS		0x5800
  #define DCAM_RAW_SIZE		0x5814
++#define DCAM_RAW_CROP_START	0x5818
++#define DCAM_RAW_CROP_SIZE	0x581c
  #define DCAM_RAW_ADDRESS	0x5820
++#define DCAM_CROP1_CTRL		0x2210
  
  #define DCAM_INT_RAW_DONE	BIT(8)
 -#define DCAM_INT_CAPTURE_ERROR	(BIT(5) | BIT(6) | BIT(7))
@@ -804,6 +807,7 @@ index af2df15..eecae57 100644
 -#define DCAM_RAW_SINGLE		BIT(6)
 +#define DCAM_RAW_MAX_BURST		BIT(6)
  #define DCAM_RAW_HALFWORD	BIT(2)
++#define DCAM_RAW_CROP_ENABLE	BIT(1)
  #define DCAM_RAW_BYPASS		BIT(0)
  #define DCAM_RAW10_DATA_TYPE	0x2b
 +
@@ -815,6 +819,10 @@ index af2df15..eecae57 100644
 +#define DCAM_LINEBUF_SHARE	0x020
 +#define DCAM_LINEBUF_MODE	(GENMASK(9, 8) | GENMASK(2, 0))
 +#define DCAM_LINEBUF_5184	7
++
++static bool rear_crop;
++module_param(rear_crop, bool, 0444);
++MODULE_PARM_DESC(rear_crop, "Capture a 1280x960 region of the rear sensor for DMA diagnosis");
 +
 +static bool csi_test_pattern;
 +module_param(csi_test_pattern, bool, 0444);
@@ -851,7 +859,7 @@ index af2df15..eecae57 100644
  };
  
  static const struct ums9621_input_mode ums9621_modes[UMS9621_NUM_INPUTS] = {
-@@ -130,22 +163,16 @@ static const struct ums9621_input_mode ums9621_modes[UMS9621_NUM_INPUTS] = {
+@@ -130,22 +171,16 @@ static const struct ums9621_input_mode ums9621_modes[UMS9621_NUM_INPUTS] = {
  		.compatible = "sprd,sensor-sub",
  		.width = 1600,
  		.height = 1200,
@@ -874,7 +882,7 @@ index af2df15..eecae57 100644
  	},
  };
  
-@@ -161,17 +188,19 @@ struct ums9621_buffer {
+@@ -161,17 +196,19 @@ struct ums9621_buffer {
  
  struct ums9621_dcam {
  	struct device *dev;
@@ -895,7 +903,38 @@ index af2df15..eecae57 100644
  	enum ums9621_input_id input;
  	struct vb2_queue queue;
  	struct mutex lock;
-@@ -319,6 +348,31 @@ restore_clocks:
+@@ -182,14 +219,26 @@ struct ums9621_dcam {
+ 	u32 sequence;
+ };
+ 
+-static unsigned int ums9621_stride(const struct ums9621_input_mode *mode)
++static unsigned int ums9621_width(const struct ums9621_dcam *cam)
++{
++	return rear_crop && cam->input == UMS9621_REAR ? 1280 :
++	       ums9621_modes[cam->input].width;
++}
++
++static unsigned int ums9621_height(const struct ums9621_dcam *cam)
++{
++	return rear_crop && cam->input == UMS9621_REAR ? 960 :
++	       ums9621_modes[cam->input].height;
++}
++
++static unsigned int ums9621_stride(const struct ums9621_dcam *cam)
+ {
+-	return ALIGN(mode->width * 2, 16);
++	return ALIGN(ums9621_width(cam) * 2, 16);
+ }
+ 
+-static unsigned int ums9621_frame_size(const struct ums9621_input_mode *mode)
++static unsigned int ums9621_frame_size(const struct ums9621_dcam *cam)
+ {
+-	return ums9621_stride(mode) * mode->height;
++	return ums9621_stride(cam) * ums9621_height(cam);
+ }
+ 
+ static void ums9621_update(void __iomem *address, u32 mask, u32 value)
+@@ -319,6 +368,31 @@ restore_clocks:
  	return ret;
  }
  
@@ -927,7 +966,7 @@ index af2df15..eecae57 100644
  static int ums9621_route(struct ums9621_dcam *cam, bool connect)
  {
  	const struct ums9621_input_mode *mode = &ums9621_modes[cam->input];
-@@ -349,13 +403,43 @@ static int ums9621_route(struct ums9621_dcam *cam, bool connect)
+@@ -349,13 +423,46 @@ static int ums9621_route(struct ums9621_dcam *cam, bool connect)
  					1000, 100000);
  }
  
@@ -966,14 +1005,18 @@ index af2df15..eecae57 100644
  	const struct ums9621_input_mode *mode = &ums9621_modes[cam->input];
  	const u32 mipi = DCAM_MIPI_RAW |
 -			 FIELD_PREP(DCAM_MIPI_PATTERN, mode->bayer_pattern);
-+			 FIELD_PREP(DCAM_MIPI_PATTERN, cam->bayer_pattern[cam->input]);
- 	const u32 raw = FIELD_PREP(DCAM_RAW_PITCH, ums9621_stride(mode) / 16) |
+-	const u32 raw = FIELD_PREP(DCAM_RAW_PITCH, ums9621_stride(mode) / 16) |
 -			DCAM_RAW_ORIGINAL | DCAM_RAW_SINGLE | DCAM_RAW_HALFWORD;
-+			DCAM_RAW_ORIGINAL | DCAM_RAW_MAX_BURST | DCAM_RAW_HALFWORD;
++			 FIELD_PREP(DCAM_MIPI_PATTERN, cam->bayer_pattern[cam->input]);
++	const u32 width = ums9621_width(cam);
++	const u32 height = ums9621_height(cam);
++	const u32 output = height << 16 | width;
++	u32 raw = FIELD_PREP(DCAM_RAW_PITCH, ums9621_stride(cam) / 16) |
++		  DCAM_RAW_ORIGINAL | DCAM_RAW_MAX_BURST | DCAM_RAW_HALFWORD;
  	void __iomem *base = cam->base;
  	u32 status, busy;
  	int ret, stop_ret;
-@@ -367,12 +451,12 @@ static int ums9621_capture(struct ums9621_dcam *cam, dma_addr_t dma)
+@@ -367,27 +474,46 @@ static int ums9621_capture(struct ums9621_dcam *cam, dma_addr_t dma)
  
  	writel(0, base + DCAM_SRAM_CTRL);
  	writel(mipi, base + DCAM_MIPI_CFG);
@@ -988,7 +1031,15 @@ index af2df15..eecae57 100644
  	writel(4 << 4, base + DCAM_RAW_EXPAND);
  	writel(1 << 4, base + DCAM_RAW_WIDTH_CTRL);
  	writel(BIT(28), base + DCAM_PATH_SEL);
-@@ -381,13 +465,26 @@ static int ums9621_capture(struct ums9621_dcam *cam, dma_addr_t dma)
+-	writel(mode->height << 16 | mode->width, base + DCAM_RAW_SIZE);
++	if (width != mode->width) {
++		ums9621_update(base + DCAM_CROP1_CTRL, BIT(0), 0);
++		writel(0, base + DCAM_RAW_CROP_START);
++		writel(output, base + DCAM_RAW_CROP_SIZE);
++		raw |= DCAM_RAW_CROP_ENABLE;
++	}
++	writel(output, base + DCAM_RAW_SIZE);
+ 	writel(lower_32_bits(dma), base + DCAM_RAW_ADDRESS);
  	writel(raw, base + DCAM_RAW_CFG);
  	writel(DCAM_COPY_REGISTERS, base + DCAM_CONTROL);
  	writel(mipi | DCAM_MIPI_ENABLE, base + DCAM_MIPI_CFG);
@@ -1017,16 +1068,34 @@ index af2df15..eecae57 100644
  	writel(mipi, base + DCAM_MIPI_CFG);
  	writel(GENMASK(18, 0), base + DCAM_PATH_STOP);
  	stop_ret = readl_poll_timeout(base + DCAM_PATH_BUSY, busy,
-@@ -427,6 +524,8 @@ static void ums9621_capture_work(struct work_struct *work)
+@@ -427,6 +553,8 @@ static void ums9621_capture_work(struct work_struct *work)
  
  		address = vb2_dma_contig_plane_dma_addr(&buffer->vb.vb2_buf, 0);
  		ret = ums9621_capture(cam, address);
 +		vb2_set_plane_payload(&buffer->vb.vb2_buf, 0,
-+				      ret ? 0 : ums9621_frame_size(&ums9621_modes[cam->input]));
++				      ret ? 0 : ums9621_frame_size(cam));
  		buffer->vb.vb2_buf.timestamp = ktime_get_ns();
  		buffer->vb.sequence = cam->sequence++;
  		buffer->vb.field = V4L2_FIELD_NONE;
-@@ -519,6 +618,10 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -451,7 +579,7 @@ static int ums9621_queue_setup(struct vb2_queue *q, unsigned int *buffers,
+ 			       struct device *alloc_devs[])
+ {
+ 	struct ums9621_dcam *cam = vb2_get_drv_priv(q);
+-	unsigned int size = ums9621_frame_size(&ums9621_modes[cam->input]);
++	unsigned int size = ums9621_frame_size(cam);
+ 
+ 	if (*planes)
+ 		return *planes == 1 && sizes[0] >= size ? 0 : -EINVAL;
+@@ -464,7 +592,7 @@ static int ums9621_queue_setup(struct vb2_queue *q, unsigned int *buffers,
+ static int ums9621_buffer_prepare(struct vb2_buffer *vb)
+ {
+ 	struct ums9621_dcam *cam = vb2_get_drv_priv(vb->vb2_queue);
+-	unsigned int size = ums9621_frame_size(&ums9621_modes[cam->input]);
++	unsigned int size = ums9621_frame_size(cam);
+ 
+ 	if (vb2_plane_size(vb, 0) < size)
+ 		return -EINVAL;
+@@ -519,6 +647,10 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
  	ret = ums9621_reset(cam);
  	if (ret)
  		goto disable_clocks;
@@ -1037,7 +1106,7 @@ index af2df15..eecae57 100644
  	ret = ums9621_csi_start(cam);
  	if (ret)
  		goto disable_clocks;
-@@ -526,10 +629,16 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -526,10 +658,16 @@ static int ums9621_start_streaming(struct vb2_queue *q, unsigned int count)
  	if (ret)
  		goto disconnect;
  
@@ -1055,7 +1124,7 @@ index af2df15..eecae57 100644
  	cam->sequence = 0;
  	spin_lock_irqsave(&cam->queue_lock, flags);
  	cam->running = true;
-@@ -564,7 +673,12 @@ static void ums9621_stop_capture(struct ums9621_dcam *cam)
+@@ -564,7 +702,12 @@ static void ums9621_stop_capture(struct ums9621_dcam *cam)
  	spin_unlock_irqrestore(&cam->queue_lock, flags);
  	cancel_work_sync(&cam->work);
  
@@ -1069,7 +1138,7 @@ index af2df15..eecae57 100644
  	ums9621_route(cam, false);
  	ums9621_csi_stop(cam);
  	clk_bulk_disable_unprepare(ARRAY_SIZE(cam->clocks), cam->clocks);
-@@ -639,7 +753,7 @@ static int ums9621_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *
+@@ -639,21 +782,20 @@ static int ums9621_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *
  	if (fmt->index)
  		return -EINVAL;
  
@@ -1078,16 +1147,26 @@ index af2df15..eecae57 100644
  	return 0;
  }
  
-@@ -653,7 +767,7 @@ static int ums9621_get_fmt(struct file *file, void *priv, struct v4l2_format *fm
- 		.height = mode->height,
- 		.bytesperline = ums9621_stride(mode),
- 		.sizeimage = ums9621_frame_size(mode),
+ static int ums9621_get_fmt(struct file *file, void *priv, struct v4l2_format *fmt)
+ {
+ 	struct ums9621_dcam *cam = video_drvdata(file);
+-	const struct ums9621_input_mode *mode = &ums9621_modes[cam->input];
+ 
+ 	fmt->fmt.pix = (struct v4l2_pix_format) {
+-		.width = mode->width,
+-		.height = mode->height,
+-		.bytesperline = ums9621_stride(mode),
+-		.sizeimage = ums9621_frame_size(mode),
 -		.pixelformat = mode->pixel_format,
++		.width = ums9621_width(cam),
++		.height = ums9621_height(cam),
++		.bytesperline = ums9621_stride(cam),
++		.sizeimage = ums9621_frame_size(cam),
 +		.pixelformat = ums9621_bayer_formats[cam->bayer_pattern[cam->input]].pixel_format,
  		.field = V4L2_FIELD_NONE,
  		.colorspace = V4L2_COLORSPACE_RAW,
  	};
-@@ -750,17 +864,22 @@ static int ums9621_sensor_bound(struct v4l2_async_notifier *notifier,
+@@ -750,17 +892,22 @@ static int ums9621_sensor_bound(struct v4l2_async_notifier *notifier,
  	struct ums9621_connection *connection = container_of(asc, struct ums9621_connection, asc);
  	const struct ums9621_input_mode *mode = &ums9621_modes[connection->input];
  	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
@@ -1111,7 +1190,7 @@ index af2df15..eecae57 100644
  	mutex_unlock(&cam->lock);
  	return 0;
  }
-@@ -811,6 +930,9 @@ static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *
+@@ -811,6 +958,9 @@ static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *
  	cam->base = devm_platform_ioremap_resource_byname(pdev, "dcam1_reg");
  	if (IS_ERR(cam->base))
  		return PTR_ERR(cam->base);
@@ -1121,7 +1200,7 @@ index af2df15..eecae57 100644
  	ret = of_address_to_resource(csi_node, 0, &res);
  	if (ret)
  		return ret;
-@@ -859,6 +981,10 @@ static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *
+@@ -859,6 +1009,10 @@ static int ums9621_resources(struct platform_device *pdev, struct ums9621_dcam *
  	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(parent_ids), cam->parents);
  	if (ret)
  		return ret;
