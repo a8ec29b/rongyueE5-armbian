@@ -6,5 +6,6 @@
 
 - [刷机和恢复](docs/install.md)
 - [APT 源与内核更新](docs/updates.md)
+- [摄像头采集](docs/camera.md)
 - [构建和发布维护](docs/build.md)
 - [上游来源与许可证](docs/upstream.md)
