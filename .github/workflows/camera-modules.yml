@@ -18,9 +18,11 @@ jobs:
     container: ubuntu:26.04
     steps:
       - name: Install the compiler and build tools
+        timeout-minutes: 5
         run: |
-          apt-get update
-          apt-get install -y clang lld llvm make bc bison flex libelf-dev libssl-dev \
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=1 update --error-on=any
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=1 install -y \
+            clang lld llvm make bc bison flex libelf-dev libssl-dev \
             ca-certificates curl git patch xz-utils
       - uses: actions/checkout@v7
         with:
