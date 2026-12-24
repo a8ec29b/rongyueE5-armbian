@@ -348,7 +348,7 @@ index 0000000..9772af6
 +MODULE_DESCRIPTION("Rongyue E5 camera sensor ID probe");
 +MODULE_LICENSE("GPL");
 diff --git a/include/media/ums9621-camsys.h b/include/media/ums9621-camsys.h
-new file mode 100755
+new file mode 100644
 index 0000000..ad03d45
 --- /dev/null
 +++ b/include/media/ums9621-camsys.h
